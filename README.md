@@ -10,9 +10,9 @@ each problem, and get an email before a page starts failing.**
 
 VitalLens is a WordPress plugin that tracks **Largest Contentful Paint (LCP)**, **Interaction
 to Next Paint (INP)** and **Cumulative Layout Shift (CLS)** for the pages you choose, using
-the Google PageSpeed Insights API. It stores every check, charts the history, names the
-element behind each failure, and emails you while a page is still passing but running out of
-margin.
+the Google PageSpeed Insights API. It stores every check, charts the history of each page and
+of the site as a whole, names the element behind each failure, and emails you while a page is
+still passing but running out of margin.
 
 **[Full documentation and guides → vitallens.zactonz.com](https://vitallens.zactonz.com/)**
 
@@ -68,10 +68,26 @@ single grid step does not.
 
 ## Features
 
+### See whether the whole site is getting better or worse
+
+The dashboard draws the site as one line: the share of pages passing, the average Lighthouse
+score and typical LCP, INP and CLS, day by day, filled in from the checks you already have.
+**Fix once, help many** then lists the causes found on the most pages, so a theme or plugin
+problem is fixed once rather than page by page.
+
+### One row per page, mobile and desktop
+
+Each page appears once, with mobile and desktop side by side and tracking switched on or off
+for each. Newly published content can be tracked automatically, scheduled posts included. That
+is on for a new install, and off after an update until you switch it on.
+
+![Tracked pages in VitalLens, one row per page with mobile and desktop side by side](docs/images/tracked-pages.webp)
+
 ### See Core Web Vitals status on your Posts and Pages lists
 
-A two-dot column shows a filled disc for real-visitor data and a ring for the lab test. Hover
-either for the latest LCP, INP and CLS. No separate screen to remember.
+A two-dot column on Posts, Pages and custom post types shows a filled disc for real-visitor
+data and a ring for the lab test. Hover either for the latest LCP, INP and CLS on mobile and
+desktop. No separate screen to remember.
 
 ![Core Web Vitals column on the WordPress Pages list](docs/images/pages-column.webp)
 
@@ -104,6 +120,9 @@ Four alerts, each switched on separately:
 That last one matters more than it sounds. WP-Cron only fires when somebody visits your site,
 so on a quiet site monitoring silently stops. VitalLens tells you.
 
+Pages already failing when first measured arrive as one summary. Settings has a test button and
+a log of recent emails, with any error.
+
 ### Client-ready reports and CSV export
 
 Every tracked page in one printable report — branded, with thresholds and data sources stated
@@ -116,7 +135,8 @@ page's complete history.
 
 A snapshot of every tracked page, check and setting is written to your uploads folder each
 time the plugin is deactivated — the step before every delete — and restores in one click.
-Deleting the plugin cannot take your history with it.
+Deleting the plugin cannot take your history with it. Backups you no longer need can be
+deleted from the same screen.
 
 ---
 
@@ -151,7 +171,7 @@ The Tracked pages screen shows the exact figure for your selection before you sa
 1. Install and activate the plugin.
 2. Go to **VitalLens → Settings** and paste your PageSpeed Insights API key. *Test key* tells
    you immediately whether it works.
-3. Go to **VitalLens → Tracked pages** and choose what to watch.
+3. Go to **VitalLens → Tracked pages** and choose what to watch, on mobile, desktop or both.
 4. The first check runs within the hour.
 
 ---
@@ -170,6 +190,12 @@ The PageSpeed score out of 100 is a weighted lab result. Core Web Vitals are thr
 metrics, and only the field (real-visitor) versions of them count toward search. A page can
 score 95 in the lab and still fail Core Web Vitals for real visitors — which is exactly why
 labelling the data source matters.
+
+### Are new posts tracked automatically?
+
+On a new install, yes. After updating from an earlier version it stays off until you switch it
+on under Settings → Content, because each tracked page uses your API quota. It stops at a limit
+you can change.
 
 ### Why have my checks stopped running?
 
@@ -211,6 +237,10 @@ VitalLens calls `https://www.googleapis.com/pagespeedonline/v5/runPagespeed` dir
 the key you provide. Each request carries the public URL of a tracked page and that key, and
 nothing else: no post content, no visitor data, no personal information, and nothing is sent
 to Zactonz or to any server of ours.
+
+While automatic tracking is on — it is on for a new install, and off after an update until you
+switch it on — newly published content is added to the tracked pages, so its URL is sent in the
+same way.
 
 Your key is stored in your own database, is never written to a backup snapshot, and is used
 only to sign these requests.
