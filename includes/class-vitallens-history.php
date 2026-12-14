@@ -171,14 +171,9 @@ class VitalLens_History {
 			'l_cls'        => self::median( $series['l_cls'] ),
 		);
 
-		$table = VitalLens_Store::daily_table();
-		// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- table name from $wpdb->prefix.
-		$id = $wpdb->get_var( $wpdb->prepare( "SELECT id FROM {$table} WHERE snapshot_day = %s AND strategy = %s", $day, $strategy ) );
-		if ( $id ) {
-			$wpdb->update( $table, $values, array( 'id' => (int) $id ) );
-		} else {
-			$wpdb->insert( $table, $values );
-		}
+		// One statement, against the unique day and device: a sweep and a manual
+		// run can both be writing today's row.
+		$wpdb->replace( VitalLens_Store::daily_table(), $values );
 	}
 
 	/**

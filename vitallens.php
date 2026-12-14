@@ -28,7 +28,7 @@ define( 'VITALLENS_URL', plugin_dir_url( __FILE__ ) );
  * Kept separate from the plugin version so a release that touches no table
  * does not make every site re-run dbDelta on the next admin request.
  */
-define( 'VITALLENS_DB_VERSION', 3 );
+define( 'VITALLENS_DB_VERSION', 4 );
 
 require_once VITALLENS_DIR . 'includes/class-vitallens-thresholds.php';
 require_once VITALLENS_DIR . 'includes/class-vitallens-psi-client.php';

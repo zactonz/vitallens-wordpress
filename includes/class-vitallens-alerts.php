@@ -60,9 +60,9 @@ class VitalLens_Alerts {
 	}
 
 	/**
-	 * Option holding pages found failing at their first check, not yet sent.
+	 * Option holding when a summary that failed to send may be tried again.
 	 */
-	const DIGEST_OPTION = 'vitallens_digest';
+	const RETRY_OPTION = 'vitallens_digest_retry';
 
 	/**
 	 * Option holding the last few emails and how each one went.
@@ -351,18 +351,9 @@ class VitalLens_Alerts {
 	 * @return void
 	 */
 	private static function queue_first_failure( $tracked ) {
-		if ( empty( VitalLens_Settings::get( 'alert_failing' ) ) ) {
-			return;
+		if ( ! empty( VitalLens_Settings::get( 'alert_failing' ) ) ) {
+			VitalLens_Store::queue_first_failure( (int) $tracked->id );
 		}
-		$queue = self::read_fresh( self::DIGEST_OPTION );
-		if ( ! is_array( $queue ) || empty( $queue['rows'] ) ) {
-			$queue = array(
-				'since' => time(),
-				'rows'  => array(),
-			);
-		}
-		$queue['rows'][ (int) $tracked->id ] = 1;
-		update_option( self::DIGEST_OPTION, $queue, false );
 	}
 
 	/**
@@ -376,8 +367,7 @@ class VitalLens_Alerts {
 	 * @return void
 	 */
 	public static function flush_digest( $force = false ) {
-		$queue = get_option( self::DIGEST_OPTION );
-		if ( ! is_array( $queue ) || empty( $queue['rows'] ) ) {
+		if ( ! VitalLens_Store::queued_first_failures() ) {
 			return;
 		}
 		// A scheduled sweep and a manual run can finish at the same moment, and
@@ -396,32 +386,32 @@ class VitalLens_Alerts {
 	 * @return void
 	 */
 	private static function send_digest( $force ) {
-		$queue = self::read_fresh( self::DIGEST_OPTION );
-		if ( ! is_array( $queue ) || empty( $queue['rows'] ) ) {
+		$queued = VitalLens_Store::queued_first_failures();
+		if ( ! $queued ) {
 			return;
 		}
+		$ids = array_keys( $queued );
 		if ( empty( VitalLens_Settings::get( 'alert_failing' ) ) ) {
-			delete_option( self::DIGEST_OPTION );
+			VitalLens_Store::unqueue_first_failures( $ids );
 			return;
 		}
 		if ( ! $force ) {
-			if ( VitalLens_Store::count_unattempted() > 0 && (int) $queue['since'] > time() - 2 * HOUR_IN_SECONDS ) {
+			if ( VitalLens_Store::count_unattempted() > 0 && min( $queued ) > time() - 2 * HOUR_IN_SECONDS ) {
 				return;
 			}
 			if ( (int) self::read_fresh( 'vitallens_last_digest' ) > time() - 6 * HOUR_IN_SECONDS ) {
 				return;
 			}
-			if ( isset( $queue['retry_after'] ) && (int) $queue['retry_after'] > time() ) {
+			if ( (int) self::read_fresh( self::RETRY_OPTION ) > time() ) {
 				return;
 			}
 		}
 
 		// Read again at send time: a page fixed or removed while waiting is
 		// not news.
-		$ids     = array_keys( $queue['rows'] );
 		$failing = self::failing_rows( $ids );
 		if ( ! $failing ) {
-			self::dequeue( $ids );
+			VitalLens_Store::unqueue_first_failures( $ids );
 			return;
 		}
 
@@ -446,41 +436,14 @@ class VitalLens_Alerts {
 		if ( ! $sent ) {
 			// Kept, and tried again in an hour. The six-hour quiet period is for
 			// mail that was actually sent.
-			$queue = self::read_fresh( self::DIGEST_OPTION );
-			if ( is_array( $queue ) ) {
-				$queue['retry_after'] = time() + HOUR_IN_SECONDS;
-				update_option( self::DIGEST_OPTION, $queue, false );
-			}
+			update_option( self::RETRY_OPTION, time() + HOUR_IN_SECONDS, false );
 			return;
 		}
+		delete_option( self::RETRY_OPTION );
 		update_option( 'vitallens_last_digest', time(), false );
-		self::dequeue( $ids );
-	}
-
-	/**
-	 * Take the rows just dealt with off the queue.
-	 *
-	 * Only those: a page queued while the email was going out has not been
-	 * reported yet.
-	 *
-	 * @param int[] $ids Row ids.
-	 * @return void
-	 */
-	private static function dequeue( $ids ) {
-		$queue = self::read_fresh( self::DIGEST_OPTION );
-		$left  = is_array( $queue ) && ! empty( $queue['rows'] ) ? array_diff_key( $queue['rows'], array_flip( $ids ) ) : array();
-		if ( ! $left ) {
-			delete_option( self::DIGEST_OPTION );
-			return;
-		}
-		update_option(
-			self::DIGEST_OPTION,
-			array(
-				'since' => time(),
-				'rows'  => $left,
-			),
-			false
-		);
+		// Only the pages just reported: one noted while the email was going out
+		// has not been.
+		VitalLens_Store::unqueue_first_failures( $ids );
 	}
 
 	/**
@@ -606,9 +569,7 @@ class VitalLens_Alerts {
 		$sent = (bool) wp_mail( $to, $subject, $html, array( 'Content-Type: text/html; charset=UTF-8' ) );
 		remove_action( 'wp_mail_failed', $capture );
 
-		$log = self::recent();
-		array_unshift(
-			$log,
+		self::remember(
 			array(
 				'time'    => time(),
 				'to'      => (string) $to,
@@ -617,9 +578,34 @@ class VitalLens_Alerts {
 				'error'   => $error,
 			)
 		);
-		update_option( self::LOG_OPTION, array_slice( $log, 0, 20 ), false );
 
 		return $sent;
+	}
+
+	/**
+	 * Add one line to the log of recent emails.
+	 *
+	 * Two sends can finish together, and this log is how the owner finds out
+	 * whether either one left, so writers take turns.
+	 *
+	 * @param array $entry Line to add.
+	 * @return void
+	 */
+	private static function remember( $entry ) {
+		$held = VitalLens_Store::lock( 'log', MINUTE_IN_SECONDS );
+		for ( $tries = 0; ! $held && $tries < 100; ++$tries ) {
+			usleep( 20000 );
+			$held = VitalLens_Store::lock( 'log', MINUTE_IN_SECONDS );
+		}
+
+		$log = self::read_fresh( self::LOG_OPTION );
+		$log = is_array( $log ) ? $log : array();
+		array_unshift( $log, $entry );
+		update_option( self::LOG_OPTION, array_slice( $log, 0, 20 ), false );
+
+		if ( $held ) {
+			VitalLens_Store::unlock( 'log' );
+		}
 	}
 
 	/**
@@ -685,11 +671,6 @@ class VitalLens_Alerts {
 			return;
 		}
 
-		$key = 'vitallens_stalled_notice';
-		if ( get_transient( $key ) ) {
-			return;
-		}
-
 		$since = VitalLens_Plugin::seconds_since_sweep();
 		$last  = null === $since
 			? __( 'never', 'vitallens' )
@@ -699,10 +680,13 @@ class VitalLens_Alerts {
 				human_time_diff( time() - $since, time() )
 			);
 
-		// Set before sending: a week, not a day. This exists to break a
-		// silence once, not to nag about a schedule somebody left alone, and a
-		// failing mail server must not be retried on every admin page.
-		set_transient( $key, 1, WEEK_IN_SECONDS );
+		// Claimed before sending, and held for a week: this exists to break a
+		// silence once, not to nag, a failing mail server must not be retried on
+		// every admin page, and admin requests arriving together must not each
+		// send it.
+		if ( ! VitalLens_Store::lock( 'stalled', WEEK_IN_SECONDS ) ) {
+			return;
+		}
 
 		self::deliver(
 			VitalLens_Settings::alert_recipient(),

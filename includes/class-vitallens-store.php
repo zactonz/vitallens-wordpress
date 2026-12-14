@@ -105,6 +105,7 @@ class VitalLens_Store {
 				strategy varchar(10) NOT NULL DEFAULT 'mobile',
 				active tinyint(1) NOT NULL DEFAULT 1,
 				last_checked_at datetime DEFAULT NULL,
+				first_failed_at datetime DEFAULT NULL,
 				created_at datetime NOT NULL,
 				PRIMARY KEY  (id),
 				UNIQUE KEY uniq_target (post_id,strategy),
@@ -708,6 +709,53 @@ class VitalLens_Store {
 				(int) $check->id
 			)
 		);
+	}
+
+	/**
+	 * Note that a page was failing the first time it was measured.
+	 *
+	 * Kept on the page's own row, so two checks finishing together cannot
+	 * overwrite each other's entry.
+	 *
+	 * @param int $tracked_id Row id.
+	 * @return void
+	 */
+	public static function queue_first_failure( $tracked_id ) {
+		global $wpdb;
+		$table = self::tracked_table();
+		// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- table name is built from $wpdb->prefix.
+		$wpdb->query( $wpdb->prepare( "UPDATE {$table} SET first_failed_at = %s WHERE id = %d AND first_failed_at IS NULL", gmdate( 'Y-m-d H:i:s' ), (int) $tracked_id ) );
+	}
+
+	/**
+	 * Pages still to be reported as failing from their first check.
+	 *
+	 * @return array<int, int> Row id => when it was noted.
+	 */
+	public static function queued_first_failures() {
+		global $wpdb;
+		$table = self::tracked_table();
+		// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- table name from $wpdb->prefix, no input.
+		$rows = $wpdb->get_results( "SELECT id, first_failed_at FROM {$table} WHERE first_failed_at IS NOT NULL" );
+
+		$queued = array();
+		foreach ( (array) $rows as $row ) {
+			$queued[ (int) $row->id ] = (int) strtotime( $row->first_failed_at . ' UTC' );
+		}
+		return $queued;
+	}
+
+	/**
+	 * Take pages off that list.
+	 *
+	 * @param int[] $ids Row ids.
+	 * @return void
+	 */
+	public static function unqueue_first_failures( $ids ) {
+		global $wpdb;
+		foreach ( $ids as $id ) {
+			$wpdb->update( self::tracked_table(), array( 'first_failed_at' => null ), array( 'id' => (int) $id ) );
+		}
 	}
 
 	/**
