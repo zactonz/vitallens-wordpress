@@ -36,14 +36,19 @@ class VitalLens_Plugin {
 		// like it installed cleanly.
 		add_action( 'admin_init', array( __CLASS__, 'schedule' ) );
 
+		// A schedule that has died runs no sweep to notice it has, so the
+		// "stopped" check also runs when somebody is in the admin.
+		add_action( 'admin_init', array( 'VitalLens_Alerts', 'check_stalled' ), 20 );
+
 		VitalLens_Alerts::boot();
+		VitalLens_Auto::boot();
 
 		if ( is_admin() ) {
 			VitalLens_Admin::boot();
+			VitalLens_Ajax::boot();
 			VitalLens_Posts_Column::boot();
 			VitalLens_Widget::boot();
 			VitalLens_Export::boot();
-			VitalLens_Backup::boot();
 		}
 	}
 
@@ -71,8 +76,15 @@ class VitalLens_Plugin {
 	 * @return void
 	 */
 	public static function activate() {
+		// Upgrade first: install() records the new schema version, after which
+		// an existing install would no longer be recognised as one.
+		VitalLens_Store::maybe_upgrade();
 		VitalLens_Store::install();
 		self::schedule();
+
+		if ( ! VitalLens_Settings::has_key() ) {
+			set_transient( 'vitallens_activated', 1, HOUR_IN_SECONDS );
+		}
 	}
 
 	/**
@@ -121,7 +133,13 @@ class VitalLens_Plugin {
 			return true;
 		}
 
-		return false !== wp_schedule_event( time() + MINUTE_IN_SECONDS, self::SWEEP_SLUG, self::SWEEP_HOOK );
+		if ( false === wp_schedule_event( time() + MINUTE_IN_SECONDS, self::SWEEP_SLUG, self::SWEEP_HOOK ) ) {
+			return false;
+		}
+		// The clock for "has it stopped?" starts again with a new event, so a
+		// reactivation after a week off is not reported as a week-long stall.
+		update_option( 'vitallens_scheduled_at', time(), false );
+		return true;
 	}
 
 	/**
@@ -141,6 +159,9 @@ class VitalLens_Plugin {
 		VitalLens_Store::maybe_upgrade();
 
 		if ( ! VitalLens_Settings::has_key() ) {
+			// Still proof that the schedule fires: without this, adding a key
+			// days after installing would look like days of stalled checks.
+			update_option( self::LAST_SWEEP_OPTION, time(), false );
 			return array(
 				'checked'   => 0,
 				'failed'    => 0,
@@ -160,6 +181,11 @@ class VitalLens_Plugin {
 		// from a schedule that has quietly stopped. A stamp written only when
 		// there was work to do cannot tell those apart.
 		update_option( self::LAST_SWEEP_OPTION, time(), false );
+
+		if ( $summary['checked'] > 0 ) {
+			VitalLens_History::record_today();
+		}
+		VitalLens_Alerts::flush_digest();
 
 		self::maybe_prune();
 
@@ -202,13 +228,20 @@ class VitalLens_Plugin {
 	 * @return bool
 	 */
 	public static function is_overdue() {
-		$since = self::seconds_since_sweep();
-		if ( null === $since ) {
+		if ( ! VitalLens_Store::count_active() ) {
+			return false;
+		}
+		$last      = (int) get_option( self::LAST_SWEEP_OPTION, 0 );
+		$scheduled = (int) get_option( 'vitallens_scheduled_at', 0 );
+
+		if ( ! $last ) {
 			// Never run, but only alarming once it has had a fair chance.
-			return VitalLens_Store::count_active() > 0 && self::installed_longer_than( 2 * HOUR_IN_SECONDS );
+			return $scheduled
+				? ( time() - $scheduled ) > 2 * HOUR_IN_SECONDS
+				: self::installed_longer_than( 2 * HOUR_IN_SECONDS );
 		}
 		$interval = (int) VitalLens_Settings::get( 'interval_hours', 24 ) * HOUR_IN_SECONDS;
-		return $since > ( 2 * $interval );
+		return ( time() - max( $last, $scheduled ) ) > ( 2 * $interval );
 	}
 
 	/**

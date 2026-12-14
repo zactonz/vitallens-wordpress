@@ -216,7 +216,7 @@ class VitalLens_PSI_Client {
 			$score = (int) round( ( (float) $lhr['categories']['performance']['score'] ) * 100 );
 		}
 
-		list( $field_source, $field ) = $this->extract_field( $body );
+		list( $field_source, $field, $raw ) = $this->extract_field( $body );
 
 		return array(
 			'url'          => $url,
@@ -225,6 +225,7 @@ class VitalLens_PSI_Client {
 			'score'        => $score,
 			'field_source' => $field_source,
 			'field'        => $field,
+			'dist'         => $this->extract_distributions( $raw ),
 			'lab'          => $this->extract_lab( $lhr ),
 			'findings'     => $this->extract_findings( $lhr ),
 			'diagnoses'    => $this->extract_diagnoses( $lhr ),
@@ -240,7 +241,7 @@ class VitalLens_PSI_Client {
 	 * that nobody has ever measured.
 	 *
 	 * @param array $body Decoded response.
-	 * @return array{0: string, 1: array}
+	 * @return array{0: string, 1: array, 2: array} Source, values, and the block they came from.
 	 */
 	private function extract_field( $body ) {
 		$page   = isset( $body['loadingExperience'] ) ? $body['loadingExperience'] : null;
@@ -249,15 +250,47 @@ class VitalLens_PSI_Client {
 		$is_fallback = $page && ! empty( $page['origin_fallback'] );
 
 		if ( $page && ! $is_fallback && ! empty( $page['metrics'] ) ) {
-			return array( self::FIELD_PAGE, $this->map_crux( $page['metrics'] ) );
+			return array( self::FIELD_PAGE, $this->map_crux( $page['metrics'] ), $page['metrics'] );
 		}
 		if ( $origin && ! empty( $origin['metrics'] ) ) {
-			return array( self::FIELD_ORIGIN, $this->map_crux( $origin['metrics'] ) );
+			return array( self::FIELD_ORIGIN, $this->map_crux( $origin['metrics'] ), $origin['metrics'] );
 		}
 		if ( $page && ! empty( $page['metrics'] ) ) {
-			return array( self::FIELD_ORIGIN, $this->map_crux( $page['metrics'] ) );
+			return array( self::FIELD_ORIGIN, $this->map_crux( $page['metrics'] ), $page['metrics'] );
 		}
-		return array( self::FIELD_NONE, array() );
+		return array( self::FIELD_NONE, array(), array() );
+	}
+
+	/**
+	 * How the visits split between good, needs work and poor.
+	 *
+	 * The single figure Google judges a page on is the 75th percentile, which
+	 * says whether it passes and nothing about how many people had a bad time.
+	 * The same response carries the split.
+	 *
+	 * @param array $metrics CrUX metrics block the values came from.
+	 * @return array<string, array<int, float>> Metric to [good, needs work, poor], each 0 to 1.
+	 */
+	private function extract_distributions( $metrics ) {
+		$map = array(
+			'LCP' => 'LARGEST_CONTENTFUL_PAINT_MS',
+			'INP' => 'INTERACTION_TO_NEXT_PAINT',
+			'CLS' => 'CUMULATIVE_LAYOUT_SHIFT_SCORE',
+		);
+
+		$out = array();
+		foreach ( $map as $key => $crux_key ) {
+			$bins = isset( $metrics[ $crux_key ]['distributions'] ) ? $metrics[ $crux_key ]['distributions'] : null;
+			if ( ! is_array( $bins ) || 3 !== count( $bins ) ) {
+				continue;
+			}
+			$parts = array();
+			foreach ( $bins as $bin ) {
+				$parts[] = isset( $bin['proportion'] ) && is_numeric( $bin['proportion'] ) ? round( max( 0, min( 1, (float) $bin['proportion'] ) ), 4 ) : 0.0;
+			}
+			$out[ $key ] = $parts;
+		}
+		return $out;
 	}
 
 	/**

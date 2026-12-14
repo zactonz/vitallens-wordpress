@@ -32,71 +32,6 @@ class VitalLens_Backup {
 	const KEEP   = 5;
 	const DIRNAME = 'vitallens-backups';
 
-	const ACTION = 'vitallens_backup';
-	const NONCE  = 'vitallens_backup';
-
-	/**
-	 * Register the admin handlers.
-	 *
-	 * @return void
-	 */
-	public static function boot() {
-		add_action( 'admin_post_' . self::ACTION, array( __CLASS__, 'handle' ) );
-	}
-
-	/**
-	 * A signed link for one of the two actions.
-	 *
-	 * @param string $do   'create' or 'restore'.
-	 * @param string $file Snapshot basename, for a restore.
-	 * @return string
-	 */
-	public static function action_url( $do, $file = '' ) {
-		$args = array(
-			'action' => self::ACTION,
-			'do'     => $do,
-		);
-		if ( '' !== $file ) {
-			$args['file'] = rawurlencode( $file );
-		}
-		return wp_nonce_url( add_query_arg( $args, admin_url( 'admin-post.php' ) ), self::NONCE );
-	}
-
-	/**
-	 * Run it and go back to the screen the user was on.
-	 *
-	 * @return void
-	 */
-	public static function handle() {
-		if ( ! current_user_can( VitalLens_Admin::CAPABILITY ) ) {
-			wp_die( esc_html__( 'You do not have permission to do that.', 'vitallens' ), 403 );
-		}
-		check_admin_referer( self::NONCE );
-
-		// phpcs:disable WordPress.Security.NonceVerification.Recommended -- verified immediately above.
-		$do   = isset( $_GET['do'] ) ? sanitize_key( wp_unslash( $_GET['do'] ) ) : '';
-		$file = isset( $_GET['file'] ) ? sanitize_file_name( wp_unslash( $_GET['file'] ) ) : '';
-		// phpcs:enable WordPress.Security.NonceVerification.Recommended
-
-		$back = admin_url( 'admin.php?page=' . VitalLens_Admin::SLUG . '-settings' );
-
-		if ( 'restore' === $do ) {
-			$result = self::restore( $file );
-			$args   = is_wp_error( $result )
-				? array( 'vitallens_msg' => 'restore_failed', 'vitallens_detail' => rawurlencode( $result->get_error_message() ) )
-				: array( 'vitallens_msg' => 'restored', 'vitallens_t' => $result['tracked'], 'vitallens_c' => $result['checks'] );
-			wp_safe_redirect( add_query_arg( $args, $back ) );
-			exit;
-		}
-
-		$result = self::create();
-		$args   = is_wp_error( $result )
-			? array( 'vitallens_msg' => 'backup_failed', 'vitallens_detail' => rawurlencode( $result->get_error_message() ) )
-			: array( 'vitallens_msg' => 'backed_up' );
-		wp_safe_redirect( add_query_arg( $args, $back ) );
-		exit;
-	}
-
 	/**
 	 * Where snapshots live.
 	 *
@@ -168,7 +103,7 @@ class VitalLens_Backup {
 			. ',"settings":' . wp_json_encode( $settings )
 		);
 
-		foreach ( array( 'tracked', 'checks', 'findings' ) as $set ) {
+		foreach ( array( 'tracked', 'checks', 'findings', 'daily' ) as $set ) {
 			$table = call_user_func( array( 'VitalLens_Store', $set . '_table' ) );
 			fwrite( $handle, ',"' . $set . '":[' ); // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fwrite
 
@@ -230,6 +165,30 @@ class VitalLens_Backup {
 		);
 
 		return $out;
+	}
+
+	/**
+	 * Delete one snapshot.
+	 *
+	 * @param string $file Basename of a snapshot.
+	 * @return true|WP_Error
+	 */
+	public static function delete( $file ) {
+		$dir = self::dir();
+		if ( is_wp_error( $dir ) ) {
+			return $dir;
+		}
+		$file = basename( (string) $file );
+		// Only our own snapshot names: a request must not be able to name any
+		// other file, even one that happens to sit in this folder.
+		if ( ! preg_match( '/^vitallens-\d{8}-\d{6}-[A-Za-z0-9]{8}\.json$/', $file ) || ! file_exists( $dir . $file ) ) {
+			return new WP_Error( 'vitallens_missing', __( 'That backup is no longer on disk.', 'vitallens' ) );
+		}
+		wp_delete_file( $dir . $file );
+		if ( file_exists( $dir . $file ) ) {
+			return new WP_Error( 'vitallens_delete', __( 'The backup could not be deleted. Check the permissions on your uploads folder.', 'vitallens' ) );
+		}
+		return true;
 	}
 
 	/**
@@ -321,7 +280,7 @@ class VitalLens_Backup {
 			$seen[ (int) $have->tracked_id . '|' . $have->checked_at ] = true;
 		}
 
-		$columns   = array( 'checked_at', 'field_source', 'score', 'f_lcp', 'f_inp', 'f_cls', 'f_fcp', 'f_ttfb', 'l_lcp', 'l_cls', 'l_tbt', 'l_si', 'l_fcp', 'l_ttfb' );
+		$columns   = array( 'checked_at', 'field_source', 'score', 'f_lcp', 'f_inp', 'f_cls', 'f_fcp', 'f_ttfb', 'l_lcp', 'l_cls', 'l_tbt', 'l_si', 'l_fcp', 'l_ttfb', 'dist' );
 		$check_map = array();
 
 		foreach ( (array) ( isset( $data['checks'] ) ? $data['checks'] : array() ) as $row ) {
@@ -345,17 +304,30 @@ class VitalLens_Backup {
 			if ( ! isset( $check_map[ (int) $row['check_id'] ] ) ) {
 				continue;
 			}
-			$wpdb->insert(
-				VitalLens_Store::findings_table(),
-				array(
-					'check_id'  => $check_map[ (int) $row['check_id'] ],
-					'title'     => (string) $row['title'],
-					'saving_ms' => (int) $row['saving_ms'],
-					'evidence'  => (string) $row['evidence'],
-				),
-				array( '%d', '%s', '%d', '%s' )
-			);
+			// Every column: a restored diagnosis that lost its kind, metric and
+			// element would come back as an opportunity with no cause.
+			$insert = array( 'check_id' => $check_map[ (int) $row['check_id'] ] );
+			foreach ( array( 'kind', 'metric', 'title', 'cause', 'label', 'selector', 'saving_ms', 'amount', 'unit', 'evidence' ) as $column ) {
+				if ( array_key_exists( $column, $row ) ) {
+					$insert[ $column ] = $row[ $column ];
+				}
+			}
+			$wpdb->insert( VitalLens_Store::findings_table(), $insert );
 			++$counts['findings'];
+		}
+
+		// Daily summaries: only the days this site does not already have.
+		$daily = VitalLens_Store::daily_table();
+		foreach ( (array) ( isset( $data['daily'] ) ? $data['daily'] : array() ) as $row ) {
+			if ( empty( $row['snapshot_day'] ) || empty( $row['strategy'] ) ) {
+				continue;
+			}
+			// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- table name from $wpdb->prefix.
+			if ( $wpdb->get_var( $wpdb->prepare( "SELECT id FROM {$daily} WHERE snapshot_day = %s AND strategy = %s", $row['snapshot_day'], $row['strategy'] ) ) ) {
+				continue;
+			}
+			unset( $row['id'] );
+			$wpdb->insert( $daily, array_intersect_key( $row, array_flip( array( 'snapshot_day', 'strategy', 'measured', 'passing', 'score', 'f_lcp', 'f_inp', 'f_cls', 'l_lcp', 'l_cls' ) ) ) );
 		}
 
 		/*

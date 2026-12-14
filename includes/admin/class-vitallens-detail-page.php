@@ -21,121 +21,246 @@ class VitalLens_Detail_Page {
 		if ( ! current_user_can( VitalLens_Admin::CAPABILITY ) ) {
 			wp_die( esc_html__( 'You do not have permission to view this page.', 'vitallens' ) );
 		}
-
+		VitalLens_Admin::open_screen( 'page' );
 		// phpcs:ignore WordPress.Security.NonceVerification.Recommended -- read-only screen selector.
-		$tracked_id = isset( $_GET['tracked'] ) ? (int) $_GET['tracked'] : 0;
-		$tracked    = $tracked_id ? VitalLens_Store::get_tracked( $tracked_id ) : null;
+		self::content( self::args( wp_unslash( $_GET ) ) );
+		VitalLens_Admin::close_screen();
+	}
 
-		if ( ! $tracked ) {
-			echo '<div class="wrap vl-wrap"><h1 class="vl-title">' . esc_html__( 'Page not found', 'vitallens' ) . '</h1>';
-			echo '<p class="vl-empty">' . esc_html__( 'That page is not being tracked.', 'vitallens' ) . '</p></div>';
+	/**
+	 * Which page and device, cleaned.
+	 *
+	 * Older links (and emails already sent) name a tracked row instead of a
+	 * post, so that still resolves.
+	 *
+	 * @param array $source Query arguments.
+	 * @return array{post: int|null, device: string}
+	 */
+	public static function args( $source ) {
+		$source = array_filter( (array) $source, 'is_scalar' );
+		$post   = isset( $source['post'] ) ? absint( $source['post'] ) : null;
+		$device = isset( $source['device'] ) ? sanitize_key( (string) $source['device'] ) : '';
+
+		if ( null === $post && ! empty( $source['tracked'] ) ) {
+			$row = VitalLens_Store::get_tracked( absint( $source['tracked'] ) );
+			if ( $row ) {
+				$post   = (int) $row->post_id;
+				$device = $device ? $device : $row->strategy;
+			}
+		}
+
+		return array(
+			'post'   => $post,
+			'device' => in_array( $device, VitalLens_Content::devices(), true ) ? $device : '',
+		);
+	}
+
+	/**
+	 * The screen body.
+	 *
+	 * @param array $args From args().
+	 * @return void
+	 */
+	public static function content( $args ) {
+		$post_id = $args['post'];
+		$rows    = null === $post_id ? array() : VitalLens_Store::rows_for_post( $post_id );
+		$exists  = null !== $post_id && ( $rows || VitalLens_Content::is_trackable( $post_id ) );
+		?>
+		<a class="vl-back" href="<?php echo esc_url( admin_url( 'admin.php?page=' . VitalLens_Admin::SLUG . '-tracked' ) ); ?>">
+			&larr; <?php esc_html_e( 'All tracked pages', 'vitallens' ); ?>
+		</a>
+		<?php
+		if ( ! $exists ) {
+			echo '<h1 class="vl-title">' . esc_html__( 'Page not found', 'vitallens' ) . '</h1>';
+			echo '<p class="vl-empty">' . esc_html__( 'That page is not being tracked.', 'vitallens' ) . '</p>';
 			return;
 		}
 
-		$latest   = VitalLens_Store::latest_check( $tracked_id, 0 );
-		$previous = VitalLens_Store::latest_check( $tracked_id, 1 );
-		$title    = VitalLens_Dashboard_Page::title_for( $tracked );
-		?>
-		<div class="wrap vl-wrap">
-			<a class="vl-back" href="<?php echo esc_url( admin_url( 'admin.php?page=' . VitalLens_Admin::SLUG . '-tracked' ) ); ?>">
-				&larr; <?php esc_html_e( 'All tracked pages', 'vitallens' ); ?>
-			</a>
+		$url    = VitalLens_Content::url_for( $post_id );
+		$url    = $url ? $url : ( $rows ? reset( $rows )->url : '' );
+		$title  = VitalLens_Content::title_for( $post_id, $url );
+		$latest = array();
+		foreach ( VitalLens_Content::devices() as $device ) {
+			$latest[ $device ] = isset( $rows[ $device ] ) ? VitalLens_Store::latest_check( (int) $rows[ $device ]->id ) : null;
+		}
 
-			<div class="vl-head">
-				<div>
-					<h1 class="vl-title"><?php echo esc_html( $title ); ?></h1>
-					<div class="vl-tags">
-						<span class="vl-tag"><?php echo esc_html( wp_parse_url( $tracked->url, PHP_URL_PATH ) ); ?></span>
-						<span class="vl-tag"><?php echo esc_html( ucfirst( $tracked->strategy ) ); ?></span>
-						<span class="vl-tag">
-							<?php
-							printf(
-								/* translators: %s: interval, e.g. "24 hours". */
-								esc_html__( 'Every %s', 'vitallens' ),
-								esc_html( (int) VitalLens_Settings::get( 'interval_hours', 24 ) . ' ' . __( 'hours', 'vitallens' ) )
-							);
-							?>
-						</span>
-						<?php if ( $latest ) : ?>
-							<span class="vl-tag"><?php echo wp_kses_post( VitalLens_View::source_badge( $latest->field_source ) ); ?></span>
-						<?php endif; ?>
-					</div>
+		// Open on the device asked for, else the first with results.
+		$selected = $args['device'];
+		if ( ! $selected ) {
+			$selected = 'mobile';
+			foreach ( VitalLens_Content::devices() as $device ) {
+				if ( $latest[ $device ] && ! empty( $rows[ $device ]->active ) ) {
+					$selected = $device;
+					break;
+				}
+			}
+		}
+		$intervals = VitalLens_Settings::intervals();
+		$interval  = (int) VitalLens_Settings::get( 'interval_hours', 24 );
+		?>
+		<div class="vl-head">
+			<div>
+				<h1 class="vl-title"><?php echo esc_html( $title ); ?></h1>
+				<div class="vl-tags">
+					<span class="vl-tag"><?php echo esc_html( (string) wp_parse_url( $url, PHP_URL_PATH ) ); ?></span>
+					<?php if ( isset( $intervals[ $interval ] ) ) : ?>
+						<span class="vl-tag"><?php echo esc_html( $intervals[ $interval ] ); ?></span>
+					<?php endif; ?>
 				</div>
-				<div class="vl-head__actions">
-					<button type="button" class="vl-btn vl-btn--primary" id="vl-recheck" data-vl-tracked="<?php echo esc_attr( (int) $tracked_id ); ?>">
+			</div>
+			<div class="vl-head__actions">
+				<a class="vl-btn vl-btn--ghost" href="<?php echo esc_url( $url ); ?>" target="_blank" rel="noopener noreferrer">
+					<?php esc_html_e( 'View page', 'vitallens' ); ?>
+				</a>
+			</div>
+		</div>
+
+		<div class="vl-groups">
+			<?php
+			foreach ( VitalLens_Content::devices() as $device ) {
+				self::render_group( $post_id, $device, isset( $rows[ $device ] ) ? $rows[ $device ] : null, $latest[ $device ], $device === $selected, $title );
+			}
+			?>
+		</div>
+
+		<?php
+		$label = VitalLens_Content::device_label( $selected );
+		?>
+		<h2 class="vl-section-title">
+			<?php
+			/* translators: %s: device name. */
+			printf( esc_html__( '%s in detail', 'vitallens' ), esc_html( $label ) );
+			?>
+		</h2>
+		<?php
+		$check = $latest[ $selected ];
+		if ( ! $check ) {
+			$message = isset( $rows[ $selected ] ) && $rows[ $selected ]->active
+				? __( 'No check has completed for this device yet. Use Check now above, or wait for the next scheduled run.', 'vitallens' )
+				: __( 'This device is not tracked for this page. Track it above to start measuring.', 'vitallens' );
+			echo '<p class="vl-empty vl-empty--pad">' . esc_html( $message ) . '</p>';
+			return;
+		}
+
+		self::render_verdict( $check, $title );
+		?>
+		<div class="vl-split">
+			<?php self::render_field( $check ); ?>
+			<?php self::render_lab( $check ); ?>
+		</div>
+		<?php
+		self::render_history( (int) $rows[ $selected ]->id, $check );
+		self::render_findings( (int) $check->id );
+	}
+
+	/**
+	 * One device's summary and actions.
+	 *
+	 * @param int         $post_id  Post id.
+	 * @param string      $device   Device.
+	 * @param object|null $row      Tracked row, possibly inactive.
+	 * @param object|null $check    Newest check.
+	 * @param bool        $selected Whether details below are for this device.
+	 * @param string      $title    Page title.
+	 * @return void
+	 */
+	private static function render_group( $post_id, $device, $row, $check, $selected, $title ) {
+		$label  = VitalLens_Content::device_label( $device );
+		$active = $row && (int) $row->active;
+		$select = VitalLens_View::detail_url( $post_id, $device );
+		?>
+		<section class="vl-card vl-group<?php echo $selected ? ' is-selected' : ''; ?>" aria-label="<?php echo esc_attr( $label ); ?>">
+			<div class="vl-group__head">
+				<a class="vl-group__name" data-vl-nav data-vl-keep-scroll href="<?php echo esc_url( $select ); ?>"<?php echo $selected ? ' aria-current="true"' : ''; ?>><?php echo esc_html( $label ); ?></a>
+				<?php
+				if ( ! $active ) {
+					echo '<span class="vl-badge vl-badge--muted">' . esc_html__( 'Not tracked', 'vitallens' ) . '</span>';
+				} elseif ( $check ) {
+					echo wp_kses_post( VitalLens_View::verdict_badge( VitalLens_Thresholds::judge( $check ) ) );
+				} elseif ( $row->last_checked_at ) {
+					echo '<span class="vl-badge vl-badge--warn">' . esc_html__( 'Check failed', 'vitallens' ) . '</span>';
+				} else {
+					echo '<span class="vl-badge vl-badge--muted">' . esc_html__( 'Waiting', 'vitallens' ) . '</span>';
+				}
+				?>
+			</div>
+
+			<?php if ( $check ) : ?>
+				<?php $judged = VitalLens_Thresholds::judge( $check ); ?>
+				<div class="vl-group__figures">
+					<?php if ( null !== $check->score ) : ?>
+						<span class="vl-group__score"><strong><?php echo esc_html( (int) $check->score ); ?></strong> <?php esc_html_e( 'Lighthouse', 'vitallens' ); ?></span>
+					<?php endif; ?>
+					<?php
+					foreach ( $judged['values'] as $metric => $value ) {
+						echo wp_kses_post( VitalLens_View::chip( $metric, $value ) );
+					}
+					echo wp_kses_post( VitalLens_View::source_badge( $check->field_source ) );
+					?>
+				</div>
+				<p class="vl-group__when">
+					<?php
+					printf(
+						/* translators: %s: human-readable duration. */
+						esc_html__( 'Checked %s ago', 'vitallens' ),
+						esc_html( human_time_diff( strtotime( $check->checked_at . ' UTC' ), time() ) )
+					);
+					if ( ! $active ) {
+						echo ' · ' . esc_html__( 'history kept', 'vitallens' );
+					}
+					?>
+				</p>
+			<?php elseif ( ! $active ) : ?>
+				<p class="vl-group__when">
+					<?php
+					printf(
+						/* translators: %s: device name. */
+						esc_html__( 'This page is not measured on %s.', 'vitallens' ),
+						esc_html( $label )
+					);
+					?>
+				</p>
+			<?php endif; ?>
+
+			<div class="vl-group__actions">
+				<?php if ( $active ) : ?>
+					<button type="button" class="vl-btn vl-btn--primary vl-btn--sm" data-vl-check-one data-tracked="<?php echo esc_attr( (int) $row->id ); ?>"<?php disabled( ! VitalLens_Settings::has_key() ); ?>>
 						<?php esc_html_e( 'Check now', 'vitallens' ); ?>
 					</button>
-					<a class="vl-btn vl-btn--ghost" href="<?php echo esc_url( VitalLens_Export::url( 'page', $tracked_id ) ); ?>">
+					<button type="button" class="vl-btn vl-btn--ghost vl-btn--sm" data-vl-track data-post="<?php echo esc_attr( $post_id ); ?>" data-device="<?php echo esc_attr( $device ); ?>" data-on="0">
+						<?php esc_html_e( 'Stop tracking', 'vitallens' ); ?>
+					</button>
+				<?php else : ?>
+					<button type="button" class="vl-btn vl-btn--primary vl-btn--sm" data-vl-track data-post="<?php echo esc_attr( $post_id ); ?>" data-device="<?php echo esc_attr( $device ); ?>" data-on="1"
+						aria-label="<?php echo esc_attr( sprintf( /* translators: 1: page title, 2: device. */ __( 'Track %1$s on %2$s', 'vitallens' ), $title, $label ) ); ?>">
+						<?php
+						/* translators: %s: device name. */
+						printf( esc_html__( 'Track on %s', 'vitallens' ), esc_html( $label ) );
+						?>
+					</button>
+				<?php endif; ?>
+				<?php if ( $row && $check ) : ?>
+					<a class="vl-btn vl-btn--ghost vl-btn--sm" href="<?php echo esc_url( VitalLens_Export::url( 'page', (int) $row->id ) ); ?>">
 						<?php esc_html_e( 'Export history', 'vitallens' ); ?>
 					</a>
-					<a class="vl-btn vl-btn--ghost" href="<?php echo esc_url( $tracked->url ); ?>" target="_blank" rel="noopener noreferrer">
-						<?php esc_html_e( 'View page', 'vitallens' ); ?>
-					</a>
-				</div>
+				<?php endif; ?>
 			</div>
-			<p class="vl-result" id="vl-recheck-result" role="status" aria-live="polite"></p>
-
-			<?php if ( ! $latest ) : ?>
-				<p class="vl-empty vl-empty--pad"><?php esc_html_e( 'No check has completed for this page yet. Use Check now above, or wait for the next scheduled run.', 'vitallens' ); ?></p>
-				</div>
-				<?php
-				return;
-			endif;
-			?>
-
-			<?php self::render_verdict( $latest, $previous, $title ); ?>
-
-			<div class="vl-split">
-				<?php self::render_field( $latest ); ?>
-				<?php self::render_lab( $latest ); ?>
-			</div>
-
-			<?php self::render_history( $tracked_id, $latest ); ?>
-			<?php self::render_findings( (int) $latest->id ); ?>
-		</div>
+		</section>
 		<?php
 	}
 
 	/**
-	 * The one-line verdict, said once at the top.
+	 * The one-line verdict, said once above the detail.
 	 *
-	 * @param object      $latest   Newest check.
-	 * @param object|null $previous The one before.
-	 * @param string      $title    Page title.
+	 * @param object $latest Newest check.
+	 * @param string $title  Page title.
 	 * @return void
 	 */
-	private static function render_verdict( $latest, $previous, $title ) {
-		$lab_only = ( VitalLens_PSI_Client::FIELD_NONE === $latest->field_source );
-		$prefix   = $lab_only ? 'l_' : 'f_';
-		$metrics  = $lab_only ? array( 'LCP', 'CLS' ) : VitalLens_Thresholds::core_metrics();
-
-		$failing  = array();
-		$tightest = null;
-
-		foreach ( $metrics as $metric ) {
-			$column = $prefix . strtolower( $metric );
-			if ( ! isset( $latest->$column ) || null === $latest->$column ) {
-				continue;
-			}
-			$value   = (float) $latest->$column;
-			$verdict = VitalLens_Thresholds::verdict( $metric, $value );
-			if ( VitalLens_Thresholds::GOOD !== $verdict ) {
-				$failing[] = $metric;
-				continue;
-			}
-			$limit = VitalLens_Thresholds::good_limit( $metric );
-			if ( $limit ) {
-				$headroom = ( $limit - $value ) / $limit;
-				if ( null === $tightest || $headroom < $tightest['headroom'] ) {
-					$tightest = array(
-						'metric'   => $metric,
-						'headroom' => $headroom,
-						'value'    => $value,
-						'limit'    => $limit,
-					);
-				}
-			}
-		}
+	private static function render_verdict( $latest, $title ) {
+		$judged   = VitalLens_Thresholds::judge( $latest );
+		$lab_only = $judged['lab'];
+		$failing  = $judged['failing'];
+		$tightest = $judged['tightest'];
 
 		if ( $failing ) {
 			$tone   = 'bad';
@@ -226,7 +351,13 @@ class VitalLens_Detail_Page {
 								<?php echo esc_html( VitalLens_Thresholds::format( $metric, $value ) ); ?>
 							</span>
 						</div>
-						<?php echo wp_kses_post( VitalLens_View::track( $metric, $value ) ); ?>
+						<?php
+						echo wp_kses_post( VitalLens_View::track( $metric, $value ) );
+						$dist = self::distribution( $latest, $metric );
+						if ( $dist ) {
+							echo wp_kses_post( VitalLens_View::distribution( $dist ) );
+						}
+						?>
 						<div class="vl-metric__note">
 							<?php
 							if ( VitalLens_Thresholds::GOOD === $verdict && $limit ) {
@@ -250,6 +381,21 @@ class VitalLens_Detail_Page {
 			<?php endif; ?>
 		</section>
 		<?php
+	}
+
+	/**
+	 * The stored visitor split for one metric.
+	 *
+	 * @param object $latest Check.
+	 * @param string $metric Metric key.
+	 * @return array|null
+	 */
+	private static function distribution( $latest, $metric ) {
+		if ( empty( $latest->dist ) ) {
+			return null;
+		}
+		$dist = json_decode( (string) $latest->dist, true );
+		return isset( $dist[ $metric ] ) && is_array( $dist[ $metric ] ) ? $dist[ $metric ] : null;
 	}
 
 	/**

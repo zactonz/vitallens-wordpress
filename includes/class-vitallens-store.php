@@ -51,6 +51,35 @@ class VitalLens_Store {
 	}
 
 	/**
+	 * Table of one summary per day and device, for the site-wide trend.
+	 *
+	 * Separate from the checks because it outlives them: retention trims
+	 * individual checks, and a year of "how is the site doing" costs two rows
+	 * a day.
+	 *
+	 * @return string
+	 */
+	public static function daily_table() {
+		global $wpdb;
+		return $wpdb->prefix . 'vitallens_daily';
+	}
+
+	/**
+	 * The SQL condition for a tracked row that is worth measuring.
+	 *
+	 * A page that has been unpublished or trashed is left in the table, so it
+	 * resumes where it left off if it comes back, but it is neither checked
+	 * nor counted meanwhile. Post id 0 is the home page.
+	 *
+	 * @param string $alias Tracked table alias.
+	 * @return string
+	 */
+	private static function live( $alias ) {
+		global $wpdb;
+		return "( {$alias}.post_id = 0 OR EXISTS ( SELECT 1 FROM {$wpdb->posts} p WHERE p.ID = {$alias}.post_id AND p.post_status = 'publish' ) )";
+	}
+
+	/**
 	 * Create or migrate the tables.
 	 *
 	 * Runs on activation and whenever VITALLENS_DB_VERSION moves. dbDelta is
@@ -101,6 +130,7 @@ class VitalLens_Store {
 				l_si float DEFAULT NULL,
 				l_fcp float DEFAULT NULL,
 				l_ttfb float DEFAULT NULL,
+				dist text,
 				PRIMARY KEY  (id),
 				KEY idx_tracked_time (tracked_id,checked_at),
 				KEY idx_time (checked_at)
@@ -134,6 +164,25 @@ class VitalLens_Store {
 			) {$charset};"
 		);
 
+		$daily = self::daily_table();
+		dbDelta(
+			"CREATE TABLE {$daily} (
+				id bigint(20) unsigned NOT NULL AUTO_INCREMENT,
+				snapshot_day date NOT NULL,
+				strategy varchar(10) NOT NULL,
+				measured int(10) unsigned NOT NULL DEFAULT 0,
+				passing int(10) unsigned NOT NULL DEFAULT 0,
+				score float DEFAULT NULL,
+				f_lcp float DEFAULT NULL,
+				f_inp float DEFAULT NULL,
+				f_cls float DEFAULT NULL,
+				l_lcp float DEFAULT NULL,
+				l_cls float DEFAULT NULL,
+				PRIMARY KEY  (id),
+				UNIQUE KEY uniq_day (snapshot_day,strategy)
+			) {$charset};"
+		);
+
 		update_option( 'vitallens_db_version', VITALLENS_DB_VERSION, false );
 	}
 
@@ -143,8 +192,30 @@ class VitalLens_Store {
 	 * @return void
 	 */
 	public static function maybe_upgrade() {
-		if ( (int) get_option( 'vitallens_db_version', 0 ) !== (int) VITALLENS_DB_VERSION ) {
-			self::install();
+		$from = (int) get_option( 'vitallens_db_version', 0 );
+		if ( $from === (int) VITALLENS_DB_VERSION ) {
+			return;
+		}
+		self::install();
+
+		// An existing install, not a new one.
+		if ( $from > 0 && $from < 3 ) {
+			/*
+			 * Auto-tracking spends the site owner's API quota, so an update
+			 * must not switch it on behind their back. New installs get the
+			 * default; this site is asked.
+			 */
+			$saved = get_option( VitalLens_Settings::OPTION, array() );
+			$saved = is_array( $saved ) ? $saved : array();
+			if ( ! isset( $saved['auto_track'] ) ) {
+				$saved['auto_track'] = 0;
+				update_option( VitalLens_Settings::OPTION, $saved, false );
+				update_option( 'vitallens_upgrade_notice', 1, false );
+			}
+			VitalLens_History::backfill();
+			// Restart the "has it stopped?" clock: 1.0 did not record runs
+			// made without a key, which would now read as a long stall.
+			update_option( 'vitallens_scheduled_at', time(), false );
 		}
 	}
 
@@ -161,23 +232,23 @@ class VitalLens_Store {
 		global $wpdb;
 
 		$post_id = (int) $post_id;
-		$url     = get_permalink( $post_id );
-		if ( ! $url ) {
+		$url     = VitalLens_Content::url_for( $post_id );
+		if ( '' === $url || ! in_array( $strategy, VitalLens_Content::devices(), true ) ) {
 			return false;
 		}
 
 		$existing = self::get_tracked_for( $post_id, $strategy );
 		if ( $existing ) {
-			$wpdb->update(
-				self::tracked_table(),
-				array(
-					'active' => 1,
-					'url'    => $url,
-				),
-				array( 'id' => (int) $existing->id ),
-				array( '%d', '%s' ),
-				array( '%d' )
+			$values = array(
+				'active' => 1,
+				'url'    => $url,
 			);
+			// Coming back after being removed: due straight away, rather than
+			// whenever its old timestamp happens to expire.
+			if ( ! (int) $existing->active ) {
+				$values['last_checked_at'] = null;
+			}
+			$wpdb->update( self::tracked_table(), $values, array( 'id' => (int) $existing->id ) );
 			return (int) $existing->id;
 		}
 
@@ -242,7 +313,8 @@ class VitalLens_Store {
 		global $wpdb;
 		$table = self::tracked_table();
 		// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- table name is built from $wpdb->prefix.
-		return $wpdb->get_results( "SELECT * FROM {$table} WHERE active = 1 ORDER BY id ASC" );
+		$live = self::live( 't' );
+		return $wpdb->get_results( "SELECT t.* FROM {$table} t WHERE t.active = 1 AND {$live} ORDER BY t.id ASC" );
 	}
 
 	/**
@@ -259,18 +331,33 @@ class VitalLens_Store {
 		global $wpdb;
 		$table = self::tracked_table();
 		// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- table name is built from $wpdb->prefix.
+		$live = self::live( 't' );
 		return $wpdb->get_results(
 			$wpdb->prepare(
-				"SELECT * FROM {$table}
-				 WHERE active = 1
-				   AND ( last_checked_at IS NULL
-				         OR last_checked_at <= DATE_SUB(UTC_TIMESTAMP(), INTERVAL %d HOUR) )
-				 ORDER BY last_checked_at IS NULL DESC, last_checked_at ASC
+				"SELECT t.* FROM {$table} t
+				 WHERE t.active = 1
+				   AND {$live}
+				   AND ( t.last_checked_at IS NULL
+				         OR t.last_checked_at <= DATE_SUB(UTC_TIMESTAMP(), INTERVAL %d HOUR) )
+				 ORDER BY t.last_checked_at IS NULL DESC, t.last_checked_at ASC
 				 LIMIT %d",
 				(int) $interval_hours,
 				(int) $limit
 			)
 		);
+	}
+
+	/**
+	 * Tracked rows that have never been tried.
+	 *
+	 * @return int
+	 */
+	public static function count_unattempted() {
+		global $wpdb;
+		$table = self::tracked_table();
+		$live  = self::live( 't' );
+		// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- table name is built from $wpdb->prefix.
+		return (int) $wpdb->get_var( "SELECT COUNT(*) FROM {$table} t WHERE t.active = 1 AND t.last_checked_at IS NULL AND {$live}" );
 	}
 
 	/**
@@ -306,6 +393,7 @@ class VitalLens_Store {
 		global $wpdb;
 		$tracked = self::tracked_table();
 		$checks  = self::checks_table();
+		$live    = self::live( 't' );
 
 		// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- table names from $wpdb->prefix, no user input.
 		return $wpdb->get_results(
@@ -320,7 +408,7 @@ class VitalLens_Store {
 			              ORDER BY checked_at DESC, id DESC
 			              LIMIT 1
 			          )
-			  WHERE t.active = 1
+			  WHERE t.active = 1 AND {$live}
 			  ORDER BY t.id ASC"
 		);
 	}
@@ -336,7 +424,7 @@ class VitalLens_Store {
 	public static function latest_for_posts( $post_ids ) {
 		global $wpdb;
 
-		$post_ids = array_values( array_filter( array_map( 'intval', (array) $post_ids ) ) );
+		$post_ids = array_values( array_unique( array_map( 'intval', (array) $post_ids ) ) );
 		if ( ! $post_ids ) {
 			return array();
 		}
@@ -348,8 +436,8 @@ class VitalLens_Store {
 		// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQLPlaceholders.UnfinishedPrepare -- $in is a list of %d placeholders built from count($post_ids) above and bound below; $post_ids is intval-mapped, filtered, and returned early when empty, so IN () cannot occur.
 		$rows = $wpdb->get_results(
 			$wpdb->prepare(
-				"SELECT t.id AS tracked_id, t.post_id, t.strategy,
-				        c.field_source, c.score, c.f_lcp, c.f_inp, c.f_cls,
+				"SELECT t.id AS tracked_id, t.post_id, t.url, t.strategy, t.last_checked_at,
+				        c.id AS check_id, c.checked_at, c.field_source, c.score, c.f_lcp, c.f_inp, c.f_cls,
 				        c.l_lcp, c.l_cls, c.l_tbt
 				   FROM {$tracked} t
 				   LEFT JOIN {$checks} c
@@ -394,8 +482,9 @@ class VitalLens_Store {
 	public static function count_active() {
 		global $wpdb;
 		$table = self::tracked_table();
+		$live  = self::live( 't' );
 		// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- table name is built from $wpdb->prefix.
-		return (int) $wpdb->get_var( "SELECT COUNT(*) FROM {$table} WHERE active = 1" );
+		return (int) $wpdb->get_var( "SELECT COUNT(*) FROM {$table} t WHERE t.active = 1 AND {$live}" );
 	}
 
 	/**
@@ -412,8 +501,60 @@ class VitalLens_Store {
 	public static function count_active_pages() {
 		global $wpdb;
 		$table = self::tracked_table();
+		$live  = self::live( 't' );
 		// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- table name is built from $wpdb->prefix.
-		return (int) $wpdb->get_var( "SELECT COUNT(DISTINCT post_id) FROM {$table} WHERE active = 1" );
+		return (int) $wpdb->get_var( "SELECT COUNT(DISTINCT t.post_id) FROM {$table} t WHERE t.active = 1 AND {$live}" );
+	}
+
+	/**
+	 * Every row for one post, removed ones included, keyed by device.
+	 *
+	 * @param int $post_id Post id, or 0 for the home page.
+	 * @return array<string, object>
+	 */
+	public static function rows_for_post( $post_id ) {
+		global $wpdb;
+		$table = self::tracked_table();
+		// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- table name is built from $wpdb->prefix.
+		$rows = $wpdb->get_results( $wpdb->prepare( "SELECT * FROM {$table} WHERE post_id = %d", (int) $post_id ) );
+		$out  = array();
+		foreach ( (array) $rows as $row ) {
+			$out[ $row->strategy ] = $row;
+		}
+		return $out;
+	}
+
+	/**
+	 * Whether there is at least one stored result to show or export.
+	 *
+	 * @return bool
+	 */
+	public static function has_results() {
+		global $wpdb;
+		$tracked = self::tracked_table();
+		$checks  = self::checks_table();
+		$live    = self::live( 't' );
+		// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- table names from $wpdb->prefix, no user input.
+		return (bool) $wpdb->get_var( "SELECT 1 FROM {$tracked} t INNER JOIN {$checks} c ON c.tracked_id = t.id WHERE t.active = 1 AND {$live} LIMIT 1" );
+	}
+
+	/**
+	 * Follow a permalink that has changed since the page was tracked.
+	 *
+	 * Without this a renamed page goes on being measured at its old address,
+	 * which answers with a redirect or a 404.
+	 *
+	 * @param object $tracked Tracked row; its url is updated in place.
+	 * @return object
+	 */
+	public static function sync_url( $tracked ) {
+		global $wpdb;
+		$url = VitalLens_Content::url_for( (int) $tracked->post_id );
+		if ( '' !== $url && $url !== $tracked->url ) {
+			$wpdb->update( self::tracked_table(), array( 'url' => $url ), array( 'id' => (int) $tracked->id ), array( '%s' ), array( '%d' ) );
+			$tracked->url = $url;
+		}
+		return $tracked;
 	}
 
 	// ------------------------------------------------------------ checks
@@ -453,6 +594,7 @@ class VitalLens_Store {
 				'l_si'         => $pick( $lab, 'SI' ),
 				'l_fcp'        => $pick( $lab, 'FCP' ),
 				'l_ttfb'       => $pick( $lab, 'TTFB' ),
+				'dist'         => empty( $result['dist'] ) ? null : wp_json_encode( $result['dist'] ),
 			)
 		);
 
@@ -637,6 +779,24 @@ class VitalLens_Store {
 	}
 
 	/**
+	 * Every finding attached to a set of checks.
+	 *
+	 * @param int[] $check_ids Check ids.
+	 * @return array<int, object>
+	 */
+	public static function findings_for_checks( $check_ids ) {
+		global $wpdb;
+		$check_ids = array_values( array_filter( array_map( 'intval', (array) $check_ids ) ) );
+		if ( ! $check_ids ) {
+			return array();
+		}
+		$table = self::findings_table();
+		$in    = implode( ',', array_fill( 0, count( $check_ids ), '%d' ) );
+		// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQLPlaceholders.UnfinishedPrepare -- $in is %d placeholders counted from $check_ids and bound below; an empty list returned early.
+		return (array) $wpdb->get_results( $wpdb->prepare( "SELECT check_id, title, metric, saving_ms, amount, unit FROM {$table} WHERE check_id IN ({$in})", $check_ids ) );
+	}
+
+	/**
 	 * Drop checks older than the retention window.
 	 *
 	 * @param int $days Keep this many days. Zero means keep everything.
@@ -679,7 +839,7 @@ class VitalLens_Store {
 	 */
 	public static function drop_all() {
 		global $wpdb;
-		foreach ( array( self::findings_table(), self::checks_table(), self::tracked_table() ) as $table ) {
+		foreach ( array( self::findings_table(), self::checks_table(), self::tracked_table(), self::daily_table() ) as $table ) {
 			// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.DirectDatabaseQuery -- uninstall only.
 			$wpdb->query( "DROP TABLE IF EXISTS {$table}" );
 		}

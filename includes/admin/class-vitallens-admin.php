@@ -1,6 +1,6 @@
 <?php
 /**
- * Admin menu, assets, and the two actions the settings screen needs.
+ * Admin menu, assets, the screen shell and the one-off notices.
  *
  * @package VitalLens
  */
@@ -16,13 +16,6 @@ class VitalLens_Admin {
 	const SLUG       = 'vitallens';
 
 	/**
-	 * Titles for screens that have no menu entry to read one from.
-	 *
-	 * @var array<string, string>
-	 */
-	private static $hidden_titles = array();
-
-	/**
 	 * Register admin hooks.
 	 *
 	 * @return void
@@ -30,9 +23,146 @@ class VitalLens_Admin {
 	public static function boot() {
 		add_action( 'admin_menu', array( __CLASS__, 'menu' ) );
 		add_action( 'admin_enqueue_scripts', array( __CLASS__, 'assets' ) );
-		add_action( 'wp_ajax_vitallens_test_key', array( __CLASS__, 'ajax_test_key' ) );
-		add_action( 'wp_ajax_vitallens_run_now', array( __CLASS__, 'ajax_run_now' ) );
-		add_action( 'wp_ajax_vitallens_check_one', array( __CLASS__, 'ajax_check_one' ) );
+		add_action( 'admin_notices', array( __CLASS__, 'notices' ) );
+		add_filter( 'parent_file', array( __CLASS__, 'highlight_menu' ) );
+		add_filter( 'plugin_action_links_' . plugin_basename( VITALLENS_FILE ), array( __CLASS__, 'action_links' ) );
+	}
+
+	/**
+	 * A Settings link on the plugins list.
+	 *
+	 * @param array $links Existing links.
+	 * @return array
+	 */
+	public static function action_links( $links ) {
+		array_unshift(
+			$links,
+			'<a href="' . esc_url( admin_url( 'admin.php?page=' . self::SLUG . '-settings' ) ) . '">' . esc_html__( 'Settings', 'vitallens' ) . '</a>'
+		);
+		return $links;
+	}
+
+	/**
+	 * Keep the VitalLens menu open on the screens that have no entry of their
+	 * own, with the entry they were reached from marked.
+	 *
+	 * @param string $parent_file Parent menu being marked.
+	 * @return string
+	 */
+	public static function highlight_menu( $parent_file ) {
+		global $plugin_page, $submenu_file;
+		if ( self::SLUG . '-page' === $plugin_page ) {
+			$submenu_file = self::SLUG . '-tracked'; // phpcs:ignore WordPress.WP.GlobalVariablesOverride.Prohibited
+			return self::SLUG;
+		}
+		if ( self::SLUG . '-report' === $plugin_page ) {
+			$submenu_file = self::SLUG; // phpcs:ignore WordPress.WP.GlobalVariablesOverride.Prohibited
+			return self::SLUG;
+		}
+		return $parent_file;
+	}
+
+	/**
+	 * Open one of our screens.
+	 *
+	 * Everything inside #vl-screen is re-rendered and swapped in place, so the
+	 * progress bar and messages sit outside it and survive a refresh.
+	 *
+	 * @param string $screen Screen name, as VitalLens_Ajax::view() knows it.
+	 * @return void
+	 */
+	public static function open_screen( $screen ) {
+		?>
+		<div class="wrap vl-wrap">
+			<hr class="wp-header-end">
+			<noscript><div class="vl-notice vl-notice--bad"><p><?php esc_html_e( 'VitalLens needs JavaScript for its buttons and filters.', 'vitallens' ); ?></p></div></noscript>
+			<div id="vl-progress" class="vl-progress" role="status" aria-live="polite" hidden></div>
+			<div id="vl-screen" data-vl-screen="<?php echo esc_attr( $screen ); ?>">
+		<?php
+	}
+
+	/**
+	 * Close a screen opened with open_screen().
+	 *
+	 * @return void
+	 */
+	public static function close_screen() {
+		?>
+			</div>
+			<div id="vl-toast" class="vl-toast" role="status" aria-live="polite"></div>
+		</div>
+		<?php
+	}
+
+	/**
+	 * The one-off messages: after activation, after an upgrade, and when
+	 * auto-tracking has reached its limit.
+	 *
+	 * @return void
+	 */
+	public static function notices() {
+		if ( ! current_user_can( self::CAPABILITY ) ) {
+			return;
+		}
+		$screen = function_exists( 'get_current_screen' ) ? get_current_screen() : null;
+		if ( ! $screen ) {
+			return;
+		}
+		$ours     = false !== strpos( $screen->id, self::SLUG );
+		$settings = admin_url( 'admin.php?page=' . self::SLUG . '-settings' );
+
+		if ( in_array( $screen->id, array( 'plugins', 'dashboard' ), true ) && get_transient( 'vitallens_activated' ) && ! VitalLens_Settings::has_key() ) {
+			self::notice(
+				'activated',
+				'info',
+				__( 'VitalLens is ready. Add your free PageSpeed API key to start measuring.', 'vitallens' ),
+				admin_url( 'admin.php?page=' . self::SLUG ),
+				__( 'Set it up', 'vitallens' )
+			);
+		}
+
+		if ( $ours && get_option( 'vitallens_upgrade_notice' ) ) {
+			self::notice(
+				'upgrade',
+				'info',
+				__( 'New in VitalLens: newly published pages can be tracked automatically. It is off on your site because each tracked page uses your API quota.', 'vitallens' ),
+				$settings . '#vl-content',
+				__( 'Choose in Settings', 'vitallens' )
+			);
+		}
+
+		if ( $ours && get_option( 'vitallens_auto_limit_hit' ) ) {
+			$auto_limit = (int) VitalLens_Settings::get( 'auto_limit', 200 );
+			self::notice(
+				'limit',
+				'warning',
+				sprintf(
+					/* translators: %d: the limit. */
+					__( 'New content is no longer being added automatically: %d pages are already tracked, the limit you set.', 'vitallens' ),
+					$auto_limit
+				),
+				$settings . '#vl-content',
+				__( 'Change the limit', 'vitallens' )
+			);
+		}
+	}
+
+	/**
+	 * One dismissible core-style notice.
+	 *
+	 * @param string $key   Which one, for dismissal.
+	 * @param string $type  'info' or 'warning'.
+	 * @param string $text  Message.
+	 * @param string $url   Button target.
+	 * @param string $label Button text.
+	 * @return void
+	 */
+	private static function notice( $key, $type, $text, $url, $label ) {
+		?>
+		<div class="notice notice-<?php echo esc_attr( $type ); ?> is-dismissible" data-vl-notice="<?php echo esc_attr( $key ); ?>">
+			<p><?php echo esc_html( $text ); ?> <a href="<?php echo esc_url( $url ); ?>"><?php echo esc_html( $label ); ?></a></p>
+		</div>
+		<?php
 	}
 
 	/**
@@ -60,49 +190,25 @@ class VitalLens_Admin {
 			add_submenu_page( self::SLUG, $page[1], $page[1], self::CAPABILITY, $page[0], $page[2] );
 		}
 
-		// Routable but not listed: both are reached from a link, and a menu
-		// entry for "whichever page you last clicked" is noise.
-		self::add_hidden_page( self::SLUG . '-page', __( 'Page report', 'vitallens' ), array( 'VitalLens_Detail_Page', 'render' ) );
-		self::add_hidden_page( self::SLUG . '-report', __( 'Core Web Vitals report', 'vitallens' ), array( 'VitalLens_Report_Page', 'render' ) );
+		/*
+		 * Routable but not listed: both are reached from a link, and a menu
+		 * entry for "whichever page you last clicked" is noise. Registered
+		 * under our menu, then taken off it just before it is drawn -- which
+		 * is what gives them a title and keeps the VitalLens menu open.
+		 */
+		add_submenu_page( self::SLUG, __( 'Page report', 'vitallens' ), __( 'Page report', 'vitallens' ), self::CAPABILITY, self::SLUG . '-page', array( 'VitalLens_Detail_Page', 'render' ) );
+		add_submenu_page( self::SLUG, __( 'Core Web Vitals report', 'vitallens' ), __( 'Core Web Vitals report', 'vitallens' ), self::CAPABILITY, self::SLUG . '-report', array( 'VitalLens_Report_Page', 'render' ) );
+		add_action( 'admin_head', array( __CLASS__, 'hide_screens' ) );
 	}
 
 	/**
-	 * A screen with a route but no menu entry.
+	 * Take the two link-only screens off the menu.
 	 *
-	 * A page with no parent is not in $submenu, so get_admin_page_title()
-	 * finds nothing and leaves $title null. admin-header.php then hands that
-	 * null to strip_tags(), which on PHP 8.1 and up prints a deprecation
-	 * notice across the top of the screen -- and leaves the browser tab
-	 * titled " < Site Name". Setting the title on the load- hook, which runs
-	 * before the header is rendered, fixes both.
-	 *
-	 * @param string   $slug     Page slug.
-	 * @param string   $title    Screen title.
-	 * @param callable $callback Renderer.
 	 * @return void
 	 */
-	private static function add_hidden_page( $slug, $title, $callback ) {
-		$hook = add_submenu_page( null, $title, $title, self::CAPABILITY, $slug, $callback );
-		if ( ! $hook ) {
-			return;
-		}
-		self::$hidden_titles[ $hook ] = $title;
-		add_action(
-			'load-' . $hook,
-			static function () use ( $hook ) {
-				$GLOBALS['title'] = VitalLens_Admin::hidden_title( $hook );
-			}
-		);
-	}
-
-	/**
-	 * The title registered for a hidden screen.
-	 *
-	 * @param string $hook Page hook.
-	 * @return string
-	 */
-	public static function hidden_title( $hook ) {
-		return isset( self::$hidden_titles[ $hook ] ) ? self::$hidden_titles[ $hook ] : '';
+	public static function hide_screens() {
+		remove_submenu_page( self::SLUG, self::SLUG . '-page' );
+		remove_submenu_page( self::SLUG, self::SLUG . '-report' );
 	}
 
 	/**
@@ -121,211 +227,54 @@ class VitalLens_Admin {
 	}
 
 	/**
-	 * Load our stylesheet only on our own screens.
+	 * Load our stylesheet and script only where we draw something.
 	 *
 	 * @param string $hook Current admin page hook.
 	 * @return void
 	 */
 	public static function assets( $hook ) {
 		/*
-		 * Our own screens, plus the two WordPress screens we render into: the
-		 * post lists, where the column lives, and the dashboard, where the
-		 * widget does. Neither needs the script.
+		 * Our own screens; the post lists, where the column and its Track
+		 * button live; the dashboard, for the widget; and the plugins list,
+		 * for dismissing the setup notice.
 		 */
-		$style_only = in_array( $hook, array( 'edit.php', 'index.php' ), true );
-		if ( false === strpos( (string) $hook, self::SLUG ) && ! $style_only ) {
+		$shared = in_array( $hook, array( 'edit.php', 'index.php', 'plugins.php' ), true );
+		if ( false === strpos( (string) $hook, self::SLUG ) && ! $shared ) {
 			return;
 		}
-		wp_enqueue_style(
-			'vitallens-admin',
-			VITALLENS_URL . 'assets/admin.css',
-			array(),
-			VITALLENS_VERSION
-		);
-		if ( $style_only ) {
-			return;
+		if ( 'plugins.php' !== $hook ) {
+			wp_enqueue_style( 'vitallens-admin', VITALLENS_URL . 'assets/admin.css', array(), VITALLENS_VERSION );
 		}
 
-		wp_enqueue_script(
-			'vitallens-admin',
-			VITALLENS_URL . 'assets/admin.js',
-			array(),
-			VITALLENS_VERSION,
-			true
-		);
+		wp_enqueue_script( 'vitallens-admin', VITALLENS_URL . 'assets/admin.js', array(), VITALLENS_VERSION, true );
 		wp_localize_script(
 			'vitallens-admin',
 			'vitallensAdmin',
 			array(
 				'ajaxUrl' => admin_url( 'admin-ajax.php' ),
-				'nonce'   => wp_create_nonce( 'vitallens_admin' ),
+				'nonce'   => wp_create_nonce( VitalLens_Ajax::NONCE ),
 				'i18n'    => array(
-					'testing'       => __( 'Testing…', 'vitallens' ),
-					'testingDetail' => __( 'Asking Google to score your home page…', 'vitallens' ),
-					'running'       => __( 'Running…', 'vitallens' ),
-					'runningDetail' => __( 'Checking the pages that are due. Google takes 10–30 seconds each, so this can run for a minute.', 'vitallens' ),
-					'checking'       => __( 'Checking…', 'vitallens' ),
-					'checkingDetail' => __( 'Asking Google to measure this page now. It usually takes 10–30 seconds.', 'vitallens' ),
+					'loading'       => __( 'Loading…', 'vitallens' ),
+					'saving'        => __( 'Saving…', 'vitallens' ),
+					'testing'       => __( 'Asking Google to score your home page…', 'vitallens' ),
+					'sending'       => __( 'Sending…', 'vitallens' ),
+					'checking'      => __( 'Asking Google to measure this page. It usually takes 10–30 seconds.', 'vitallens' ),
+					/* translators: 1: position, 2: total, 3: page and device. */
+					'progress'      => __( 'Checking %1$s of %2$s: %3$s', 'vitallens' ),
+					'stop'          => __( 'Stop', 'vitallens' ),
+					'stopping'      => __( 'Stopping after this page…', 'vitallens' ),
+					/* translators: 1: number checked, 2: number that failed. */
+					'finished'      => __( 'Finished: %1$s checked, %2$s failed.', 'vitallens' ),
+					'nothingDue'    => __( 'Everything has been checked within its interval.', 'vitallens' ),
+					/* translators: %s: number of checks. */
+					'checkAll'      => __( 'Check all %s again', 'vitallens' ),
+					'noneTracked'   => __( 'No pages are being tracked yet.', 'vitallens' ),
 					'copied'        => __( 'Copied', 'vitallens' ),
 					'copy'          => __( 'Copy', 'vitallens' ),
 					'failed'        => __( 'Something went wrong. Try again.', 'vitallens' ),
+					'expired'       => __( 'This page has been open too long. Reload it and try again.', 'vitallens' ),
+					'leave'         => __( 'Checks are still running. Leave anyway?', 'vitallens' ),
 				),
-			)
-		);
-	}
-
-	/**
-	 * Check that the saved key actually works.
-	 *
-	 * Probes the site's own home page: it is guaranteed to exist, and a key
-	 * that can read it can read anything else we will ask for.
-	 *
-	 * @return void
-	 */
-	public static function ajax_test_key() {
-		check_ajax_referer( 'vitallens_admin', 'nonce' );
-		if ( ! current_user_can( self::CAPABILITY ) ) {
-			wp_send_json_error( array( 'message' => __( 'You do not have permission to do that.', 'vitallens' ) ), 403 );
-		}
-
-		// Test what was typed if anything was, so the button answers for the
-		// key in front of you rather than the one saved an hour ago.
-		$typed = isset( $_POST['api_key'] ) ? sanitize_text_field( wp_unslash( $_POST['api_key'] ) ) : '';
-		$key   = ( '' !== $typed && false === strpos( $typed, '•' ) ) ? $typed : (string) VitalLens_Settings::get( 'api_key', '' );
-
-		if ( '' === trim( $key ) ) {
-			wp_send_json_error( array( 'message' => __( 'Paste a key first.', 'vitallens' ) ) );
-		}
-
-		$client = new VitalLens_PSI_Client( $key );
-		$result = $client->test( home_url( '/' ) );
-
-		if ( is_wp_error( $result ) ) {
-			wp_send_json_error( array( 'message' => $result->get_error_message() ) );
-		}
-
-		wp_send_json_success( array( 'message' => __( 'Key accepted — Google answered for your home page.', 'vitallens' ) ) );
-	}
-
-	/**
-	 * Re-check one tracked page on demand.
-	 *
-	 * The sweep only looks at pages whose interval has elapsed, which is right
-	 * for a schedule and wrong for someone who has just fixed a page and wants
-	 * to know whether it worked. This goes straight to
-	 * VitalLens_Checker::run_one(), so being early is not a reason to refuse.
-	 *
-	 * @return void
-	 */
-	public static function ajax_check_one() {
-		check_ajax_referer( 'vitallens_admin', 'nonce' );
-		if ( ! current_user_can( self::CAPABILITY ) ) {
-			wp_send_json_error( array( 'message' => __( 'You do not have permission to do that.', 'vitallens' ) ), 403 );
-		}
-
-		if ( ! VitalLens_Settings::has_key() ) {
-			wp_send_json_success(
-				array(
-					'message' => __( 'No API key saved yet — nothing can be checked until one is.', 'vitallens' ),
-					'tone'    => 'bad',
-				)
-			);
-		}
-
-		$tracked_id = isset( $_POST['tracked'] ) ? absint( wp_unslash( $_POST['tracked'] ) ) : 0;
-		$tracked    = $tracked_id ? VitalLens_Store::get_tracked( $tracked_id ) : null;
-
-		if ( ! $tracked ) {
-			wp_send_json_error( array( 'message' => __( 'That page is not being tracked.', 'vitallens' ) ), 404 );
-		}
-
-		$result = VitalLens_Checker::run_one( $tracked );
-
-		if ( is_wp_error( $result ) ) {
-			/*
-			 * Google's own wording, not ours: "quota exceeded" or "that URL is
-			 * not reachable" is the thing the person needs to read, and
-			 * flattening it to "check failed" throws that away.
-			 */
-			wp_send_json_success(
-				array(
-					'message' => $result->get_error_message(),
-					'tone'    => 'bad',
-				)
-			);
-		}
-
-		wp_send_json_success(
-			array(
-				'message' => __( 'Checked. Reloading with the new numbers…', 'vitallens' ),
-				'tone'    => 'ok',
-				'reload'  => true,
-			)
-		);
-	}
-
-	/**
-	 * Run one sweep by hand.
-	 *
-	 * @return void
-	 */
-	public static function ajax_run_now() {
-		check_ajax_referer( 'vitallens_admin', 'nonce' );
-		if ( ! current_user_can( self::CAPABILITY ) ) {
-			wp_send_json_error( array( 'message' => __( 'You do not have permission to do that.', 'vitallens' ) ), 403 );
-		}
-
-		if ( ! VitalLens_Settings::has_key() ) {
-			wp_send_json_success(
-				array(
-					'message' => __( 'No API key saved yet — nothing can be checked until one is.', 'vitallens' ),
-					'tone'    => 'bad',
-				)
-			);
-		}
-
-		$summary = VitalLens_Plugin::sweep();
-
-		if ( 0 === $summary['checked'] && 0 === $summary['failed'] ) {
-			$message = VitalLens_Store::count_active() > 0
-				? __( 'Nothing was due. Every tracked page has been checked within its interval.', 'vitallens' )
-				: __( 'No pages are being tracked yet.', 'vitallens' );
-			wp_send_json_success(
-				array(
-					'message' => $message,
-					'tone'    => 'ok',
-				)
-			);
-		}
-
-		$message = sprintf(
-			/* translators: 1: number of checks run, 2: number that failed, 3: number still waiting. */
-			_n( 'Ran %1$d check. %2$d failed, %3$d still due.', 'Ran %1$d checks. %2$d failed, %3$d still due.', $summary['checked'], 'vitallens' ),
-			$summary['checked'],
-			$summary['failed'],
-			$summary['remaining']
-		);
-
-		$errors = array();
-		foreach ( array_slice( $summary['errors'], 0, 3, true ) as $reason => $count ) {
-			$errors[] = $count > 1
-				? sprintf(
-					/* translators: 1: error message, 2: how many checks hit it. */
-					__( '%1$s (%2$d checks)', 'vitallens' ),
-					$reason,
-					$count
-				)
-				: $reason;
-		}
-
-		wp_send_json_success(
-			array(
-				'message' => $message,
-				'errors'  => $errors,
-				// Nothing measured and something broken is a failure, whatever
-				// the transport says. Reporting it in the "it worked" colour is
-				// how a dead API key goes unnoticed for a fortnight.
-				'tone'    => ( 0 === $summary['checked'] && $summary['failed'] > 0 ) ? 'bad' : 'ok',
 			)
 		);
 	}

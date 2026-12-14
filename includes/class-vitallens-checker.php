@@ -26,6 +26,7 @@ class VitalLens_Checker {
 		if ( ! $tracked || empty( $tracked->url ) ) {
 			return new WP_Error( 'vitallens_no_target', __( 'That page is not being tracked.', 'vitallens' ) );
 		}
+		$tracked = VitalLens_Store::sync_url( $tracked );
 
 		$client = new VitalLens_PSI_Client( (string) VitalLens_Settings::get( 'api_key', '' ) );
 		$result = $client->fetch( (string) $tracked->url, (string) $tracked->strategy );

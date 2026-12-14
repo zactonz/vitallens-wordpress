@@ -90,11 +90,10 @@ class VitalLens_Widget {
 			<?php if ( $worst ) : ?>
 				<ul class="vl-widget__list">
 					<?php foreach ( $worst as $item ) : ?>
-						<?php $row = $item['row']; ?>
 						<li>
-							<a href="<?php echo esc_url( VitalLens_View::detail_url( $row->tracked_id ) ); ?>">
-								<span class="vl-widget__name"><?php echo esc_html( VitalLens_Dashboard_Page::title_for( $row ) ); ?></span>
-								<span class="vl-widget__why"><?php echo esc_html( $item['reason'] ); ?></span>
+							<a href="<?php echo esc_url( VitalLens_View::detail_url( $item['post_id'], $item['devices'][0]['row']->strategy ) ); ?>">
+								<span class="vl-widget__name"><?php echo esc_html( VitalLens_Content::title_for( $item['post_id'], $item['url'] ) ); ?></span>
+								<span class="vl-widget__why"><?php echo esc_html( VitalLens_Content::device_label( $item['devices'][0]['row']->strategy ) . ': ' . $item['devices'][0]['reason'] ); ?></span>
 							</a>
 						</li>
 					<?php endforeach; ?>

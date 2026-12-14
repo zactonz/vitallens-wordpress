@@ -7,9 +7,8 @@
  * which band it happens to sit in. A band check only speaks once visitors are
  * already feeling it; by then the useful moment has passed.
  *
- * Every send goes through notify() so consent, the daily cooldown and the
- * recipient are settled in one place and a detector added later cannot forget
- * to ask.
+ * Every send goes through deliver(), which records the outcome, so "did it
+ * send?" has an answer on the Settings screen.
  *
  * @package VitalLens
  */
@@ -61,6 +60,16 @@ class VitalLens_Alerts {
 	}
 
 	/**
+	 * Option holding pages found failing at their first check, not yet sent.
+	 */
+	const DIGEST_OPTION = 'vitallens_digest';
+
+	/**
+	 * Option holding the last few emails and how each one went.
+	 */
+	const LOG_OPTION = 'vitallens_mail_log';
+
+	/**
 	 * Compare a stored check against the one before it.
 	 *
 	 * @param int    $check_id Stored check id.
@@ -69,15 +78,21 @@ class VitalLens_Alerts {
 	 * @return void
 	 */
 	public static function evaluate( $check_id, $tracked, $result ) {
-		$previous = VitalLens_Store::latest_check( (int) $tracked->id, 1 );
-		if ( ! $previous ) {
-			// With nothing to compare against, a standing failure is
-			// indistinguishable from a new one. Saying nothing beats alarming
-			// someone about a state that may have been true for months.
-			return;
-		}
 		$current = VitalLens_Store::latest_check( (int) $tracked->id, 0 );
 		if ( ! $current ) {
+			return;
+		}
+
+		$previous = VitalLens_Store::latest_check( (int) $tracked->id, 1 );
+		if ( ! $previous ) {
+			/*
+			 * Nothing to compare with, so this is not a change -- but it is
+			 * still news to someone who has just started monitoring. These are
+			 * collected and sent as one summary, not one email per page.
+			 */
+			if ( VitalLens_Thresholds::judge( $current )['failing'] ) {
+				self::queue_first_failure( $tracked );
+			}
 			return;
 		}
 
@@ -88,40 +103,34 @@ class VitalLens_Alerts {
 		$prefix  = $use_lab ? 'l_' : 'f_';
 		$metrics = $use_lab ? array( 'LCP', 'CLS', 'TBT' ) : VitalLens_Thresholds::core_metrics();
 
+		$changes = array();
 		foreach ( $metrics as $metric ) {
 			$column = $prefix . strtolower( $metric );
-			if ( ! isset( $current->$column ) || null === $current->$column ) {
-				continue;
-			}
-			if ( ! isset( $previous->$column ) || null === $previous->$column ) {
+			if ( ! isset( $current->$column, $previous->$column ) ) {
 				continue;
 			}
 
-			$now  = (float) $current->$column;
-			$was  = (float) $previous->$column;
+			$now = (float) $current->$column;
+			$was = (float) $previous->$column;
 
 			if ( ! VitalLens_Thresholds::is_material( $metric, $was, $now ) ) {
 				continue;
 			}
 
 			$type = self::classify( $metric, $was, $now, $use_lab );
-			if ( ! $type ) {
-				continue;
-			}
-
-			self::notify(
-				$type,
-				$tracked,
-				array(
+			if ( $type ) {
+				$changes[] = array(
+					'type'     => $type,
 					'metric'   => $metric,
 					'was'      => $was,
 					'now'      => $now,
-					'lab_only' => $use_lab,
 					'consumed' => VitalLens_Thresholds::margin_consumed( $metric, $was, $now ),
-					'regained' => VitalLens_Thresholds::margin_regained( $metric, $was, $now ),
-					'limit'    => VitalLens_Thresholds::good_limit( $metric ),
-				)
-			);
+				);
+			}
+		}
+
+		if ( $changes ) {
+			self::send_page_alert( $tracked, $changes, $current );
 		}
 	}
 
@@ -177,191 +186,377 @@ class VitalLens_Alerts {
 	}
 
 	/**
-	 * Send one alert, if the user asked for this kind and has not had it today.
+	 * One email for everything that moved on one page.
 	 *
-	 * @param string $type    Alert type.
+	 * One per check, not one per metric: a page whose LCP, INP and CLS all
+	 * cross at once is one problem, and sending only the first metric found
+	 * hid the other two.
+	 *
 	 * @param object $tracked Tracked row.
-	 * @param array  $data    Values for the copy.
+	 * @param array  $changes Changes found, each with type, metric, was, now.
+	 * @param object $current Newest check.
 	 * @return bool Whether mail was sent.
 	 */
-	public static function notify( $type, $tracked, $data ) {
+	private static function send_page_alert( $tracked, $changes, $current ) {
 		$types = self::types();
-		if ( ! isset( $types[ $type ] ) ) {
-			return false;
+		$keep  = array();
+		foreach ( $changes as $change ) {
+			$type = $change['type'];
+			if ( empty( VitalLens_Settings::get( $types[ $type ]['setting'] ) ) ) {
+				continue;
+			}
+			// Per page, per kind, per day: a flapping metric cannot turn into
+			// a stream of mail.
+			if ( get_transient( self::sent_key( $type, $tracked->id ) ) ) {
+				continue;
+			}
+			$keep[] = $change;
 		}
-		if ( empty( VitalLens_Settings::get( $types[ $type ]['setting'] ) ) ) {
+		if ( ! $keep ) {
 			return false;
 		}
 
-		// Per page, per type, per day: a flapping metric cannot turn into a
-		// stream of mail, and a second sweep cannot double-send.
-		$key = 'vitallens_sent_' . md5( $type . ':' . (int) $tracked->id . ':' . gmdate( 'Y-m-d' ) );
-		if ( get_transient( $key ) ) {
-			return false;
+		$order = array( 'failing', 'regression', 'headroom', 'recovered' );
+		usort(
+			$keep,
+			static function ( $a, $b ) use ( $order ) {
+				return array_search( $a['type'], $order, true ) <=> array_search( $b['type'], $order, true );
+			}
+		);
+
+		$lead_type = $keep[0]['type'];
+		$title     = VitalLens_Content::title_for( $tracked->post_id, $tracked->url );
+		$device    = VitalLens_Content::device_label( $tracked->strategy );
+		$names     = implode(
+			', ',
+			array_column(
+				array_filter(
+					$keep,
+					static function ( $c ) use ( $lead_type ) {
+						return $c['type'] === $lead_type;
+					}
+				),
+				'metric'
+			)
+		);
+
+		switch ( $lead_type ) {
+			case 'failing':
+				/* translators: 1: metric abbreviations, 2: page title, 3: device. */
+				$subject = sprintf( __( '%1$s now failing on %2$s (%3$s)', 'vitallens' ), $names, $title, $device );
+				$heading = __( 'Now failing', 'vitallens' );
+				break;
+			case 'regression':
+				/* translators: 1: metric abbreviations, 2: page title, 3: device. */
+				$subject = sprintf( __( '%1$s getting worse on %2$s (%3$s)', 'vitallens' ), $names, $title, $device );
+				$heading = __( 'Already failing, and getting worse', 'vitallens' );
+				break;
+			case 'headroom':
+				/* translators: 1: metric abbreviations, 2: page title, 3: device. */
+				$subject = sprintf( __( '%1$s using up its margin on %2$s (%3$s)', 'vitallens' ), $names, $title, $device );
+				$heading = __( 'Running out of headroom', 'vitallens' );
+				break;
+			default:
+				/* translators: 1: metric abbreviations, 2: page title, 3: device. */
+				$subject = sprintf( __( '%1$s passing again on %2$s (%3$s)', 'vitallens' ), $names, $title, $device );
+				$heading = __( 'Passing again', 'vitallens' );
 		}
 
-		$copy = self::copy( $type, $tracked, $data );
-		if ( ! $copy ) {
-			return false;
+		$rows = array();
+		foreach ( $keep as $change ) {
+			$metric = $change['metric'];
+			$value  = sprintf(
+				/* translators: 1: earlier value, 2: later value, 3: the limit. */
+				__( '%1$s → %2$s (good up to %3$s)', 'vitallens' ),
+				VitalLens_Thresholds::format( $metric, $change['was'] ),
+				VitalLens_Thresholds::format( $metric, $change['now'] ),
+				VitalLens_Thresholds::format( $metric, VitalLens_Thresholds::good_limit( $metric ) )
+			);
+			$rows[] = array( self::metric_name( $metric ), $value );
 		}
 
-		$to      = VitalLens_Settings::alert_recipient();
-		$headers = array( 'Content-Type: text/html; charset=UTF-8' );
+		$lead = sprintf(
+			/* translators: 1: page title, 2: device. */
+			__( 'Something changed on %1$s, measured on %2$s.', 'vitallens' ),
+			$title,
+			$device
+		);
+		if ( 'failing' === $lead_type ) {
+			$lead .= ' ' . sprintf(
+				/* translators: %s: what failing means for a visitor. */
+				__( 'In practice, %s', 'vitallens' ),
+				self::metric_meaning( $keep[0]['metric'] )
+			);
+		}
 
-		$sent = wp_mail( $to, $copy['subject'], self::wrap( $copy ), $headers );
+		$sent = self::deliver(
+			VitalLens_Settings::alert_recipient(),
+			$subject,
+			self::wrap( $heading, $lead, $rows, self::source_note( $current ), VitalLens_View::detail_url( $tracked->post_id, $tracked->strategy ) )
+		);
 
 		if ( $sent ) {
-			set_transient( $key, 1, DAY_IN_SECONDS );
+			foreach ( $keep as $change ) {
+				set_transient( self::sent_key( $change['type'], $tracked->id ), 1, DAY_IN_SECONDS );
+			}
 		}
 
 		/**
 		 * Fires after an alert was attempted.
 		 *
-		 * @param string $type    Alert type.
+		 * @param string $type    The most serious kind in the email.
 		 * @param object $tracked Tracked row.
 		 * @param bool   $sent    Whether wp_mail accepted it.
 		 */
-		do_action( 'vitallens_alert_sent', $type, $tracked, $sent );
+		do_action( 'vitallens_alert_sent', $lead_type, $tracked, $sent );
 
-		return (bool) $sent;
+		return $sent;
 	}
 
 	/**
-	 * Subject and body for each type.
+	 * Cooldown key for one kind of alert on one row today.
 	 *
-	 * Subjects name the page and the consequence rather than the mechanism:
-	 * someone scanning an inbox needs to know which page and whether it
-	 * matters without opening anything.
-	 *
-	 * @param string $type    Alert type.
-	 * @param object $tracked Tracked row.
-	 * @param array  $d       Values.
-	 * @return array{subject: string, heading: string, lead: string, rows: array}|null
+	 * @param string $type       Alert type.
+	 * @param int    $tracked_id Row id.
+	 * @return string
 	 */
-	private static function copy( $type, $tracked, $d ) {
-		$title  = $tracked->post_id ? get_the_title( (int) $tracked->post_id ) : $tracked->url;
-		$title  = $title ? $title : $tracked->url;
-		$metric = isset( $d['metric'] ) ? $d['metric'] : '';
-		$name   = self::metric_name( $metric );
-		$was    = VitalLens_Thresholds::format( $metric, isset( $d['was'] ) ? $d['was'] : null );
-		$now    = VitalLens_Thresholds::format( $metric, isset( $d['now'] ) ? $d['now'] : null );
-		$source = ! empty( $d['lab_only'] )
-			? __( 'Measured by a lab test — Google has no real-user data for this page.', 'vitallens' )
-			: __( 'Measured against real visitors over the last 28 days.', 'vitallens' );
+	private static function sent_key( $type, $tracked_id ) {
+		return 'vitallens_sent_' . md5( $type . ':' . (int) $tracked_id . ':' . gmdate( 'Y-m-d' ) );
+	}
 
-		switch ( $type ) {
-			case 'failing':
-				return array(
-					'subject' => sprintf(
-						/* translators: 1: metric abbreviation, 2: page title. */
-						__( '%1$s is now failing on %2$s', 'vitallens' ),
-						$metric,
-						$title
-					),
-					'heading' => __( 'Now failing', 'vitallens' ),
-					'lead'    => sprintf(
-						/* translators: 1: metric name, 2: page title, 3: what the metric means. */
-						__( '%1$s on %2$s has crossed out of Google’s “good” range, which means %3$s', 'vitallens' ),
-						$name,
-						$title,
-						self::metric_meaning( $metric )
-					),
-					'rows'    => array(
-						array( __( 'Before', 'vitallens' ), $was ),
-						array( __( 'Now', 'vitallens' ), $now ),
-						array( __( 'Fails at', 'vitallens' ), VitalLens_Thresholds::format( $metric, $d['limit'] ) ),
-					),
-					'source'  => $source,
-				);
+	/**
+	 * Where the numbers in an email came from, in words.
+	 *
+	 * @param object $check Check row.
+	 * @return string
+	 */
+	private static function source_note( $check ) {
+		switch ( $check->field_source ) {
+			case VitalLens_PSI_Client::FIELD_PAGE:
+				return __( 'Measured against real visitors to this page over the last 28 days.', 'vitallens' );
+			case VitalLens_PSI_Client::FIELD_ORIGIN:
+				return __( 'Google has no data for this page on its own, so these figures describe your whole site over the last 28 days.', 'vitallens' );
+			default:
+				return __( 'Measured by a lab test — Google has no real-user data for this page.', 'vitallens' );
+		}
+	}
 
-			case 'regression':
-				return array(
-					'subject' => sprintf(
-						/* translators: 1: metric abbreviation, 2: page title. */
-						__( '%1$s is getting worse on %2$s', 'vitallens' ),
-						$metric,
-						$title
-					),
-					'heading' => __( 'Already failing, and getting worse', 'vitallens' ),
-					'lead'    => sprintf(
-						/* translators: 1: metric name, 2: page title. */
-						__( '%1$s on %2$s was already outside the “good” range, and it has just moved further in the wrong direction.', 'vitallens' ),
-						$name,
-						$title
-					),
-					'rows'    => array(
-						array( __( 'Before', 'vitallens' ), $was ),
-						array( __( 'Now', 'vitallens' ), $now ),
-					),
-					'source'  => $source,
-				);
+	/**
+	 * Remember a page that was failing the first time it was checked.
+	 *
+	 * @param object $tracked Tracked row.
+	 * @return void
+	 */
+	private static function queue_first_failure( $tracked ) {
+		if ( empty( VitalLens_Settings::get( 'alert_failing' ) ) ) {
+			return;
+		}
+		$queue = get_option( self::DIGEST_OPTION );
+		if ( ! is_array( $queue ) || empty( $queue['rows'] ) ) {
+			$queue = array(
+				'since' => time(),
+				'rows'  => array(),
+			);
+		}
+		$queue['rows'][ (int) $tracked->id ] = 1;
+		update_option( self::DIGEST_OPTION, $queue, false );
+	}
 
-			case 'headroom':
-				$pct = (int) round( ( isset( $d['consumed'] ) ? (float) $d['consumed'] : 0 ) * 100 );
-				return array(
-					'subject' => sprintf(
-						/* translators: 1: metric abbreviation, 2: page title. */
-						__( '%1$s is using up its margin on %2$s', 'vitallens' ),
-						$metric,
-						$title
-					),
-					'heading' => __( 'Running out of headroom', 'vitallens' ),
-					'lead'    => sprintf(
-						/* translators: 1: metric name, 2: page title, 3: percentage. */
-						__( '%1$s on %2$s is still inside the “good” range, so nothing is failing yet — but this one move spent %3$d%% of the room it had left.', 'vitallens' ),
-						$name,
-						$title,
-						$pct
-					),
-					'rows'    => array(
-						array( __( 'Before', 'vitallens' ), $was ),
-						array( __( 'Now', 'vitallens' ), $now ),
-						array( __( 'Fails at', 'vitallens' ), VitalLens_Thresholds::format( $metric, $d['limit'] ) ),
-						array( __( 'Margin used', 'vitallens' ), $pct . '%' ),
-					),
-					'source'  => $source,
-				);
-
-			case 'recovered':
-				return array(
-					'subject' => sprintf(
-						/* translators: 1: metric abbreviation, 2: page title. */
-						__( '%1$s is passing again on %2$s', 'vitallens' ),
-						$metric,
-						$title
-					),
-					'heading' => __( 'Passing again', 'vitallens' ),
-					'lead'    => sprintf(
-						/* translators: 1: metric name, 2: page title. */
-						__( '%1$s on %2$s is back inside the “good” range. Whatever changed, it worked — worth noting so it can be repeated if it slips again.', 'vitallens' ),
-						$name,
-						$title
-					),
-					'rows'    => array(
-						array( __( 'Before', 'vitallens' ), $was ),
-						array( __( 'Now', 'vitallens' ), $now ),
-					),
-					'source'  => $source,
-				);
-
-			case 'stalled':
-				return array(
-					'subject' => sprintf(
-						/* translators: %s: site name. */
-						__( 'VitalLens has stopped checking %s', 'vitallens' ),
-						get_bloginfo( 'name' )
-					),
-					'heading' => __( 'Monitoring needs attention', 'vitallens' ),
-					'lead'    => __( 'No check has completed in twice the scheduled interval. No news from us is not good news here — it means nothing is being watched, so a regression could pass unnoticed.', 'vitallens' ),
-					'rows'    => array(
-						array( __( 'Last successful run', 'vitallens' ), isset( $d['last'] ) ? $d['last'] : __( 'never', 'vitallens' ) ),
-						array( __( 'Most likely cause', 'vitallens' ), __( 'WP-Cron has not fired — the site may be too quiet for it', 'vitallens' ) ),
-					),
-					'source'  => '',
-				);
+	/**
+	 * Send the collected first-check failures, when the time is right.
+	 *
+	 * Waits for the first full pass over everything tracked (two hours at
+	 * most), so a new install gets one email listing the problems rather than
+	 * one per batch.
+	 *
+	 * @param bool $force Send now.
+	 * @return void
+	 */
+	public static function flush_digest( $force = false ) {
+		$queue = get_option( self::DIGEST_OPTION );
+		if ( ! is_array( $queue ) || empty( $queue['rows'] ) ) {
+			return;
+		}
+		if ( empty( VitalLens_Settings::get( 'alert_failing' ) ) ) {
+			delete_option( self::DIGEST_OPTION );
+			return;
+		}
+		if ( ! $force ) {
+			if ( VitalLens_Store::count_unattempted() > 0 && (int) $queue['since'] > time() - 2 * HOUR_IN_SECONDS ) {
+				return;
+			}
+			if ( (int) get_option( 'vitallens_last_digest', 0 ) > time() - 6 * HOUR_IN_SECONDS ) {
+				return;
+			}
 		}
 
-		return null;
+		// Read again at send time: a page fixed or removed while waiting is
+		// not news.
+		$failing = self::failing_rows( array_keys( $queue['rows'] ) );
+		if ( ! $failing ) {
+			delete_option( self::DIGEST_OPTION );
+			return;
+		}
+
+		$failing_pages = count( array_unique( array_column( $failing, 'post_id' ) ) );
+		$sent  = self::deliver(
+			VitalLens_Settings::alert_recipient(),
+			sprintf(
+				/* translators: 1: number of pages, 2: site name. */
+				_n( '%1$d page is failing Core Web Vitals on %2$s', '%1$d pages are failing Core Web Vitals on %2$s', $failing_pages, 'vitallens' ),
+				$failing_pages,
+				wp_specialchars_decode( get_bloginfo( 'name' ), ENT_QUOTES )
+			),
+			self::wrap(
+				__( 'Found on the first check', 'vitallens' ),
+				__( 'These pages were already outside Google’s “good” range when VitalLens first measured them. From here on you will be told about changes.', 'vitallens' ),
+				self::failing_table( $failing ),
+				'',
+				admin_url( 'admin.php?page=' . VitalLens_Admin::SLUG )
+			)
+		);
+
+		update_option( 'vitallens_last_digest', time(), false );
+		if ( $sent ) {
+			delete_option( self::DIGEST_OPTION );
+		}
+	}
+
+	/**
+	 * Tracked rows whose latest check is failing.
+	 *
+	 * @param int[]|null $only Restrict to these row ids, or null for all.
+	 * @return array<int, array{post_id: int, title: string, strategy: string, text: string}>
+	 */
+	private static function failing_rows( $only = null ) {
+		$out = array();
+		foreach ( VitalLens_Store::latest_for_all() as $row ) {
+			if ( empty( $row->check_id ) || ( null !== $only && ! in_array( (int) $row->tracked_id, $only, true ) ) ) {
+				continue;
+			}
+			$judged = VitalLens_Thresholds::judge( $row );
+			if ( ! $judged['failing'] ) {
+				continue;
+			}
+			$parts = array();
+			foreach ( $judged['failing'] as $metric ) {
+				$parts[] = $metric . ' ' . VitalLens_Thresholds::format( $metric, $judged['values'][ $metric ] );
+			}
+			$out[] = array(
+				'post_id'  => (int) $row->post_id,
+				'title'    => VitalLens_Content::title_for( $row->post_id, $row->url ),
+				'strategy' => $row->strategy,
+				'text'     => implode( ', ', $parts ),
+			);
+		}
+		return $out;
+	}
+
+	/**
+	 * Failing pages as email table rows.
+	 *
+	 * @param array $failing From failing_rows().
+	 * @return array<int, array{0: string, 1: string}>
+	 */
+	private static function failing_table( $failing ) {
+		$rows = array();
+		foreach ( array_slice( $failing, 0, 20 ) as $item ) {
+			$rows[] = array(
+				$item['title'],
+				$item['text'] . ' · ' . VitalLens_Content::device_label( $item['strategy'] ),
+			);
+		}
+		if ( count( $failing ) > 20 ) {
+			$rows[] = array(
+				__( 'And more', 'vitallens' ),
+				sprintf(
+					/* translators: %d: number of further results not listed. */
+					_n( '%d further result on the dashboard', '%d further results on the dashboard', count( $failing ) - 20, 'vitallens' ),
+					count( $failing ) - 20
+				),
+			);
+		}
+		return $rows;
+	}
+
+	/**
+	 * Send the current state now, so delivery can be checked.
+	 *
+	 * @return true|WP_Error
+	 */
+	public static function send_test() {
+		$failing = self::failing_rows();
+		$rows    = $failing
+			? self::failing_table( $failing )
+			: array( array( __( 'Failing pages', 'vitallens' ), __( 'None right now', 'vitallens' ) ) );
+
+		$to   = VitalLens_Settings::alert_recipient();
+		$sent = self::deliver(
+			$to,
+			sprintf(
+				/* translators: %s: site name. */
+				__( 'VitalLens test email from %s', 'vitallens' ),
+				wp_specialchars_decode( get_bloginfo( 'name' ), ENT_QUOTES )
+			),
+			self::wrap(
+				__( 'Test email', 'vitallens' ),
+				__( 'If you can read this, alerts from VitalLens reach you. This is where your pages stand at the moment.', 'vitallens' ),
+				$rows,
+				'',
+				admin_url( 'admin.php?page=' . VitalLens_Admin::SLUG )
+			)
+		);
+
+		if ( $sent ) {
+			return true;
+		}
+		$log = self::recent();
+		return new WP_Error( 'vitallens_mail', isset( $log[0]['error'] ) && '' !== $log[0]['error'] ? $log[0]['error'] : '' );
+	}
+
+	/**
+	 * Hand a message to wp_mail() and record what happened.
+	 *
+	 * @param string $to      Recipient.
+	 * @param string $subject Subject.
+	 * @param string $html    Body.
+	 * @return bool
+	 */
+	private static function deliver( $to, $subject, $html ) {
+		$error   = '';
+		$capture = static function ( $failure ) use ( &$error ) {
+			if ( is_wp_error( $failure ) ) {
+				$error = $failure->get_error_message();
+			}
+		};
+		add_action( 'wp_mail_failed', $capture );
+		$sent = (bool) wp_mail( $to, $subject, $html, array( 'Content-Type: text/html; charset=UTF-8' ) );
+		remove_action( 'wp_mail_failed', $capture );
+
+		$log = self::recent();
+		array_unshift(
+			$log,
+			array(
+				'time'    => time(),
+				'to'      => (string) $to,
+				'subject' => (string) $subject,
+				'sent'    => $sent,
+				'error'   => $error,
+			)
+		);
+		update_option( self::LOG_OPTION, array_slice( $log, 0, 20 ), false );
+
+		return $sent;
+	}
+
+	/**
+	 * The last emails, newest first.
+	 *
+	 * @return array<int, array{time: int, to: string, subject: string, sent: bool, error: string}>
+	 */
+	public static function recent() {
+		$log = get_option( self::LOG_OPTION, array() );
+		return is_array( $log ) ? $log : array();
 	}
 
 	/**
@@ -370,27 +565,29 @@ class VitalLens_Alerts {
 	 * Tables and inline styles on purpose: this is the only layout that holds
 	 * up across Outlook, Gmail and Apple Mail without a build step.
 	 *
-	 * @param array $copy Copy parts.
+	 * @param string $heading Small heading.
+	 * @param string $lead    One or two sentences.
+	 * @param array  $rows    Label and value pairs.
+	 * @param string $note    Where the figures came from.
+	 * @param string $link    Where the button goes.
 	 * @return string
 	 */
-	private static function wrap( $copy ) {
-		$rows = '';
-		foreach ( $copy['rows'] as $row ) {
-			$rows .= '<tr>'
-				. '<td style="padding:8px 16px 8px 0;font-size:14px;color:#5c5f72;">' . esc_html( $row[0] ) . '</td>'
+	private static function wrap( $heading, $lead, $rows, $note, $link ) {
+		$table = '';
+		foreach ( $rows as $row ) {
+			$table .= '<tr>'
+				. '<td style="padding:8px 16px 8px 0;font-size:14px;color:#5c5f72;vertical-align:top;">' . esc_html( $row[0] ) . '</td>'
 				. '<td style="padding:8px 0;font-size:14px;color:#14141c;font-weight:600;">' . esc_html( $row[1] ) . '</td>'
 				. '</tr>';
 		}
 
-		$dashboard = admin_url( 'admin.php?page=' . VitalLens_Admin::SLUG );
-
 		return '<div style="font-family:-apple-system,BlinkMacSystemFont,Segoe UI,Roboto,sans-serif;max-width:560px;margin:0 auto;padding:28px 24px;color:#14141c;">'
 			. '<div style="font-size:11px;font-weight:700;letter-spacing:.08em;text-transform:uppercase;color:#8d90a1;margin-bottom:10px;">'
-			. esc_html( $copy['heading'] ) . '</div>'
-			. '<p style="font-size:15px;line-height:1.6;color:#5c5f72;margin:0 0 18px;">' . esc_html( $copy['lead'] ) . '</p>'
-			. '<table role="presentation" cellpadding="0" cellspacing="0" border="0" style="border-collapse:collapse;margin:0 0 18px;">' . $rows . '</table>'
-			. ( $copy['source'] ? '<p style="font-size:12px;color:#8d90a1;margin:0 0 20px;line-height:1.6;">' . esc_html( $copy['source'] ) . '</p>' : '' )
-			. '<a href="' . esc_url( $dashboard ) . '" style="display:inline-block;background:#4f46e5;color:#fff;font-size:14px;font-weight:600;text-decoration:none;padding:12px 20px;border-radius:10px;">'
+			. esc_html( $heading ) . '</div>'
+			. '<p style="font-size:15px;line-height:1.6;color:#5c5f72;margin:0 0 18px;">' . esc_html( $lead ) . '</p>'
+			. '<table role="presentation" cellpadding="0" cellspacing="0" border="0" style="border-collapse:collapse;margin:0 0 18px;">' . $table . '</table>'
+			. ( $note ? '<p style="font-size:12px;color:#8d90a1;margin:0 0 20px;line-height:1.6;">' . esc_html( $note ) . '</p>' : '' )
+			. '<a href="' . esc_url( $link ) . '" style="display:inline-block;background:#4f46e5;color:#fff;font-size:14px;font-weight:600;text-decoration:none;padding:12px 20px;border-radius:10px;">'
 			. esc_html__( 'Open VitalLens', 'vitallens' ) . '</a>'
 			. '<p style="font-size:11px;color:#8d90a1;margin:22px 0 0;line-height:1.6;">'
 			. esc_html__( 'You are getting this because alerts are switched on in VitalLens settings.', 'vitallens' )
@@ -401,13 +598,14 @@ class VitalLens_Alerts {
 	 * Check whether the schedule has stopped, and say so once a week.
 	 *
 	 * Every other alert fires on a change. This one fires on the absence of
-	 * one, which is the gap: if checks stop, the screen looks exactly like a
-	 * healthy site. Only we can tell those apart.
+	 * one. It runs after a sweep and also when wp-admin is loaded: a schedule
+	 * that has died runs no sweep, so a check made only there could never
+	 * report the thing it exists for.
 	 *
 	 * @return void
 	 */
 	public static function check_stalled() {
-		if ( empty( VitalLens_Settings::get( 'alert_stalled' ) ) ) {
+		if ( empty( VitalLens_Settings::get( 'alert_stalled' ) ) || ! VitalLens_Settings::has_key() ) {
 			return;
 		}
 		if ( ! VitalLens_Plugin::is_overdue() ) {
@@ -428,17 +626,29 @@ class VitalLens_Alerts {
 				human_time_diff( time() - $since, time() )
 			);
 
-		$stub = (object) array(
-			'id'      => 0,
-			'post_id' => 0,
-			'url'     => home_url( '/' ),
-		);
+		// Set before sending: a week, not a day. This exists to break a
+		// silence once, not to nag about a schedule somebody left alone, and a
+		// failing mail server must not be retried on every admin page.
+		set_transient( $key, 1, WEEK_IN_SECONDS );
 
-		if ( self::notify( 'stalled', $stub, array( 'last' => $last ) ) ) {
-			// A week, not a day: this exists to break a silence once, not to
-			// nag about a schedule somebody has deliberately left alone.
-			set_transient( $key, 1, WEEK_IN_SECONDS );
-		}
+		self::deliver(
+			VitalLens_Settings::alert_recipient(),
+			sprintf(
+				/* translators: %s: site name. */
+				__( 'VitalLens has stopped checking %s', 'vitallens' ),
+				wp_specialchars_decode( get_bloginfo( 'name' ), ENT_QUOTES )
+			),
+			self::wrap(
+				__( 'Monitoring needs attention', 'vitallens' ),
+				__( 'No scheduled check has completed in twice the interval you chose. No news is not good news here: nothing is being watched, so a regression could pass unnoticed.', 'vitallens' ),
+				array(
+					array( __( 'Last scheduled run', 'vitallens' ), $last ),
+					array( __( 'Most likely cause', 'vitallens' ), __( 'WP-Cron has not fired — the site may be too quiet for it', 'vitallens' ) ),
+				),
+				'',
+				admin_url( 'admin.php?page=' . VitalLens_Admin::SLUG . '-settings' )
+			)
+		);
 	}
 
 	/**

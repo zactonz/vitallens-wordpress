@@ -42,6 +42,24 @@ class VitalLens_View {
 	}
 
 	/**
+	 * The worst verdict a check carries, as a word.
+	 *
+	 * @param array $judged From VitalLens_Thresholds::judge().
+	 * @return string
+	 */
+	public static function verdict_badge( $judged ) {
+		$level = $judged['level'];
+		$class = array(
+			VitalLens_Thresholds::GOOD  => 'good',
+			VitalLens_Thresholds::NEEDS => 'warn',
+			VitalLens_Thresholds::POOR  => 'bad',
+		);
+		return '<span class="vl-badge vl-badge--' . esc_attr( isset( $class[ $level ] ) ? $class[ $level ] : 'muted' ) . '">'
+			. esc_html( VitalLens_Thresholds::verdict_label( $level ) )
+			. '</span>';
+	}
+
+	/**
 	 * A metric value as a coloured chip.
 	 *
 	 * @param string     $metric Metric key.
@@ -242,11 +260,15 @@ class VitalLens_View {
 			);
 		}
 
+		static $n = 0;
+		++$n;
+		$gradient = 'vlArea' . $n;
+
 		$svg = '<svg class="vl-chart" viewBox="0 0 ' . $width . ' ' . $height . '" preserveAspectRatio="none" role="img" aria-label="' . esc_attr( $label ) . '">';
-		$svg .= '<defs><linearGradient id="vlArea" x1="0" y1="0" x2="0" y2="1">'
+		$svg .= '<defs><linearGradient id="' . esc_attr( $gradient ) . '" x1="0" y1="0" x2="0" y2="1">'
 			. '<stop offset="0%" stop-color="' . esc_attr( $stroke ) . '" stop-opacity=".2"/>'
 			. '<stop offset="100%" stop-color="' . esc_attr( $stroke ) . '" stop-opacity="0"/></linearGradient></defs>';
-		$svg .= '<path d="' . esc_attr( $area ) . '" fill="url(#vlArea)"/>';
+		$svg .= '<path d="' . esc_attr( $area ) . '" fill="url(#' . esc_attr( $gradient ) . ')"/>';
 		if ( null !== $limit_y ) {
 			$svg .= '<line x1="0" y1="' . esc_attr( $limit_y ) . '" x2="' . $width . '" y2="' . esc_attr( $limit_y ) . '" stroke="#ef4444" stroke-width="1.5" stroke-dasharray="6 5"/>';
 		}
@@ -354,6 +376,7 @@ class VitalLens_View {
 				'fill' => true,
 			),
 			'polyline'       => array(
+				'vector-effect'    => true,
 				'points'           => true,
 				'stroke'           => true,
 				'stroke-width'     => true,
@@ -362,6 +385,7 @@ class VitalLens_View {
 				'stroke-linecap'   => true,
 			),
 			'line'           => array(
+				'vector-effect'    => true,
 				'x1'               => true,
 				'y1'               => true,
 				'x2'               => true,
@@ -451,14 +475,173 @@ class VitalLens_View {
 	}
 
 	/**
-	 * The admin URL for one tracked page's detail screen.
+	 * The admin URL for one page's report, both devices.
 	 *
-	 * @param int $tracked_id Tracked row id.
+	 * @param int    $post_id  Post id, or 0 for the home page.
+	 * @param string $strategy Device to open on.
 	 * @return string
 	 */
-	public static function detail_url( $tracked_id ) {
-		return admin_url(
-			'admin.php?page=' . VitalLens_Admin::SLUG . '-page&tracked=' . (int) $tracked_id
+	public static function detail_url( $post_id, $strategy = '' ) {
+		$url = 'admin.php?page=' . VitalLens_Admin::SLUG . '-page&post=' . (int) $post_id;
+		if ( in_array( $strategy, VitalLens_Content::devices(), true ) ) {
+			$url .= '&device=' . $strategy;
+		}
+		return admin_url( $url );
+	}
+
+	/**
+	 * How the visits to one metric split, as a three-part bar with figures.
+	 *
+	 * @param array<int, float> $parts Good, needs work, poor; each 0 to 1.
+	 * @return string
+	 */
+	public static function distribution( $parts ) {
+		if ( ! is_array( $parts ) || 3 !== count( $parts ) || array_sum( $parts ) <= 0 ) {
+			return '';
+		}
+		$classes = array( 'good', 'needs', 'poor' );
+		/* translators: %d: percentage of visits. */
+		$labels = array( __( '%d%% good', 'vitallens' ), __( '%d%% needs work', 'vitallens' ), __( '%d%% poor', 'vitallens' ) );
+
+		$pct  = array();
+		$bar  = '';
+		$text = array();
+		foreach ( array_values( $parts ) as $i => $part ) {
+			$pct[ $i ] = (int) round( (float) $part * 100 );
+			$bar      .= '<span class="vl-dist__part vl-dist__part--' . $classes[ $i ] . '" style="width:' . esc_attr( round( (float) $part * 100, 1 ) ) . '%"></span>';
+			$text[]    = '<span class="vl-dist__key vl-dist__key--' . $classes[ $i ] . '">' . esc_html( sprintf( $labels[ $i ], $pct[ $i ] ) ) . '</span>';
+		}
+
+		return '<span class="vl-dist" role="img" aria-label="' . esc_attr(
+			sprintf(
+				/* translators: 1: good, 2: needs work, 3: poor percentages. */
+				__( 'Visits: %1$d%% good, %2$d%% need work, %3$d%% poor', 'vitallens' ),
+				$pct[0],
+				$pct[1],
+				$pct[2]
+			)
+		) . '"><span class="vl-dist__bar">' . $bar . '</span></span><span class="vl-dist__legend">' . implode( '', $text ) . '</span>';
+	}
+
+	/**
+	 * A daily series, with an optional line the figure should stay under.
+	 *
+	 * Points are placed by date, so a gap when nothing was measured shows as a
+	 * gap in time rather than being squeezed out.
+	 *
+	 * @param array $points List of array{day: string, value: float}, oldest first.
+	 * @param array $args   unit ('percent'|'score'|'ms'|'cls'), limit (float|null), label (string).
+	 * @return string
+	 */
+	public static function trend( $points, $args ) {
+		$unit  = isset( $args['unit'] ) ? $args['unit'] : 'percent';
+		$limit = isset( $args['limit'] ) ? $args['limit'] : null;
+		$label = isset( $args['label'] ) ? $args['label'] : '';
+		if ( count( $points ) < 2 ) {
+			return '<p class="vl-empty vl-empty--pad">' . esc_html__( 'The trend needs two days of results. It fills in as checks run.', 'vitallens' ) . '</p>';
+		}
+
+		$width  = 900;
+		$height = 220;
+		$values = array_map(
+			static function ( $p ) {
+				return (float) $p['value'];
+			},
+			$points
 		);
+
+		if ( 'percent' === $unit || 'score' === $unit ) {
+			$max = 100;
+		} else {
+			$max = max( max( $values ), (float) $limit ) * 1.15;
+		}
+		$max = $max > 0 ? $max : 1;
+
+		$first = strtotime( $points[0]['day'] . ' UTC' );
+		$span  = max( 1, strtotime( $points[ count( $points ) - 1 ]['day'] . ' UTC' ) - $first );
+
+		$line = array();
+		$data = array();
+		foreach ( $points as $point ) {
+			$ts     = strtotime( $point['day'] . ' UTC' );
+			$value  = (float) $point['value'];
+			$x      = round( ( ( $ts - $first ) / $span ) * $width, 1 );
+			$y      = round( $height - ( min( $value, $max ) / $max ) * ( $height - 6 ) - 3, 1 );
+			$line[] = $x . ',' . $y;
+			$data[] = array(
+				'x' => $x,
+				'y' => $y,
+				'v' => self::trend_value( $value, $unit ),
+				'd' => date_i18n( get_option( 'date_format' ), $ts, true ),
+				'b' => '#4f46e5',
+			);
+		}
+
+		static $n = 0;
+		++$n;
+		$gradient = 'vlTrend' . $n;
+		$path     = 'M' . implode( ' L', $line ) . ' L' . $width . ',' . $height . ' L0,' . $height . ' Z';
+		$limit_y  = null !== $limit ? round( $height - ( $limit / $max ) * ( $height - 6 ) - 3, 1 ) : null;
+
+		$aria = sprintf(
+			/* translators: 1: what is charted, 2: first value, 3: last value. */
+			__( '%1$s over time, from %2$s to %3$s', 'vitallens' ),
+			$label,
+			self::trend_value( $values[0], $unit ),
+			self::trend_value( end( $values ), $unit )
+		);
+
+		$svg  = '<svg class="vl-chart vl-chart--trend" viewBox="0 0 ' . $width . ' ' . $height . '" preserveAspectRatio="none" role="img" aria-label="' . esc_attr( $aria ) . '">';
+		$svg .= '<defs><linearGradient id="' . esc_attr( $gradient ) . '" x1="0" y1="0" x2="0" y2="1">'
+			. '<stop offset="0%" stop-color="#4f46e5" stop-opacity=".18"/><stop offset="100%" stop-color="#4f46e5" stop-opacity="0"/></linearGradient></defs>';
+		foreach ( array( $max, $max / 2 ) as $tick ) {
+			$tick_y = round( $height - ( $tick / $max ) * ( $height - 6 ) - 3, 1 );
+			$svg   .= '<line x1="0" y1="' . esc_attr( $tick_y ) . '" x2="' . $width . '" y2="' . esc_attr( $tick_y ) . '" stroke="#ebebf1" stroke-width="1" vector-effect="non-scaling-stroke"/>';
+		}
+		$svg .= '<path d="' . esc_attr( $path ) . '" fill="url(#' . esc_attr( $gradient ) . ')"/>';
+		if ( null !== $limit_y ) {
+			$svg .= '<line x1="0" y1="' . esc_attr( $limit_y ) . '" x2="' . $width . '" y2="' . esc_attr( $limit_y ) . '" stroke="#ef4444" stroke-width="1.5" stroke-dasharray="6 5" vector-effect="non-scaling-stroke"/>';
+		}
+		$svg .= '<polyline points="' . esc_attr( implode( ' ', $line ) ) . '" stroke="#4f46e5" stroke-width="2.5" fill="none" stroke-linejoin="round" stroke-linecap="round" vector-effect="non-scaling-stroke"/>';
+		$svg .= '</svg>';
+
+		// The scale sits in HTML over the stretched SVG, where text would distort.
+		$axis  = '<span class="vl-axis vl-axis--top" aria-hidden="true">' . esc_html( self::trend_value( $max, $unit ) ) . '</span>';
+		$axis .= '<span class="vl-axis vl-axis--mid" aria-hidden="true">' . esc_html( self::trend_value( $max / 2, $unit ) ) . '</span>';
+		if ( null !== $limit_y ) {
+			$axis .= '<span class="vl-axis vl-axis--limit" aria-hidden="true" style="top:' . esc_attr( round( $limit_y / $height * 100, 1 ) ) . '%">'
+				/* translators: %s: threshold value. */
+				. esc_html( sprintf( __( 'good up to %s', 'vitallens' ), self::trend_value( $limit, $unit ) ) ) . '</span>';
+		}
+
+		return '<div class="vl-chart-wrap" tabindex="0" data-vl-chart="' . esc_attr( wp_json_encode( $data ) ) . '"'
+			. ' data-vl-chart-w="' . esc_attr( $width ) . '" data-vl-chart-h="' . esc_attr( $height ) . '">'
+			. $svg
+			. $axis
+			. '<span class="vl-chart-guide" aria-hidden="true"></span>'
+			. '<span class="vl-chart-dot" aria-hidden="true"></span>'
+			. '<span class="vl-chart-tip" role="status" aria-live="polite"></span>'
+			. '</div>'
+			. '<div class="vl-chart-foot"><span>' . esc_html( $data[0]['d'] ) . '</span><span>' . esc_html( $data[ count( $data ) - 1 ]['d'] ) . '</span></div>';
+	}
+
+	/**
+	 * A trend figure as a person reads it.
+	 *
+	 * @param float  $value Value.
+	 * @param string $unit  'percent', 'score', 'ms' or 'cls'.
+	 * @return string
+	 */
+	public static function trend_value( $value, $unit ) {
+		switch ( $unit ) {
+			case 'percent':
+				return number_format_i18n( round( $value ) ) . '%';
+			case 'score':
+				return number_format_i18n( round( $value ) );
+			case 'cls':
+				return VitalLens_Thresholds::format( 'CLS', $value );
+			default:
+				return VitalLens_Thresholds::format( 'LCP', $value );
+		}
 	}
 }

@@ -33,6 +33,53 @@ class VitalLens_Report_Page {
 	}
 
 	/**
+	 * The share of pages passing over the last 90 days, on the device with
+	 * the most history.
+	 *
+	 * @return void
+	 */
+	private static function render_trend() {
+		$devices = VitalLens_History::devices_with_data();
+		if ( ! $devices ) {
+			return;
+		}
+		$points = array();
+		foreach ( VitalLens_History::series( $devices[0], 90 ) as $day ) {
+			if ( $day->measured ) {
+				$points[] = array(
+					'day'   => $day->snapshot_day,
+					'value' => 100 * $day->passing / $day->measured,
+				);
+			}
+		}
+		if ( count( $points ) < 2 ) {
+			return;
+		}
+		?>
+		<section class="vl-card">
+			<h2 class="vl-card__title">
+				<?php
+				/* translators: %s: device name. */
+				printf( esc_html__( 'Pages passing, last 90 days (%s)', 'vitallens' ), esc_html( VitalLens_Content::device_label( $devices[0] ) ) );
+				?>
+			</h2>
+			<?php
+			echo wp_kses(
+				VitalLens_View::trend(
+					$points,
+					array(
+						'unit'  => 'percent',
+						'label' => __( 'Pages passing', 'vitallens' ),
+					)
+				),
+				VitalLens_View::svg_allowed()
+			);
+			?>
+		</section>
+		<?php
+	}
+
+	/**
 	 * Render.
 	 *
 	 * @return void
@@ -149,12 +196,15 @@ class VitalLens_Report_Page {
 				<?php endforeach; ?>
 			</div>
 
+			<?php self::render_trend(); ?>
+
 			<div class="vl-card vl-card--flush">
 				<div class="vl-scroll">
 				<table class="vl-table vl-table--report">
 					<thead>
 						<tr>
 							<th scope="col"><?php esc_html_e( 'Page', 'vitallens' ); ?></th>
+							<th scope="col"><?php esc_html_e( 'Device', 'vitallens' ); ?></th>
 							<th scope="col" class="vl-hide-sm"><?php esc_html_e( 'Source', 'vitallens' ); ?></th>
 							<th scope="col" class="vl-num"><?php esc_html_e( 'Score', 'vitallens' ); ?></th>
 							<th scope="col" class="vl-num"><?php esc_html_e( 'LCP', 'vitallens' ); ?></th>
@@ -165,50 +215,65 @@ class VitalLens_Report_Page {
 					</thead>
 					<tbody>
 					<?php if ( ! $rows ) : ?>
-						<tr><td colspan="7" class="vl-empty vl-empty--pad"><?php esc_html_e( 'No pages are being tracked yet.', 'vitallens' ); ?></td></tr>
+						<tr><td colspan="8" class="vl-empty vl-empty--pad"><?php esc_html_e( 'No pages are being tracked yet.', 'vitallens' ); ?></td></tr>
 					<?php endif; ?>
 					<?php
-					foreach ( $rows as $row ) :
-						$lab_only = ( VitalLens_PSI_Client::FIELD_NONE === $row->field_source );
-						$prefix   = $lab_only ? 'l_' : 'f_';
-						?>
-						<tr>
-							<td>
-								<span class="vl-table__title"><?php echo esc_html( VitalLens_Dashboard_Page::title_for( $row ) ); ?></span>
-								<span class="vl-table__sub"><?php echo esc_html( wp_parse_url( $row->url, PHP_URL_PATH ) ); ?></span>
-							</td>
-							<td class="vl-hide-sm">
-								<?php
-								if ( empty( $row->check_id ) ) {
-									echo '<span class="vl-muted">' . esc_html__( 'Not checked yet', 'vitallens' ) . '</span>';
-								} else {
-									echo wp_kses_post( VitalLens_View::source_badge( $row->field_source ) );
-								}
-								?>
-							</td>
-							<td class="vl-num">
-								<?php echo esc_html( isset( $row->score ) && null !== $row->score ? (int) $row->score : '—' ); ?>
-							</td>
-							<?php
-							foreach ( array( 'LCP', 'INP', 'CLS' ) as $metric ) :
-								$column = $prefix . strtolower( $metric );
-								$value  = isset( $row->$column ) ? $row->$column : null;
-								$colors = VitalLens_Thresholds::verdict_colors( VitalLens_Thresholds::verdict( $metric, $value ) );
-								?>
-								<td class="vl-num" style="color:<?php echo esc_attr( null === $value ? '#83869a' : $colors['text'] ); ?>">
-									<?php echo esc_html( VitalLens_Thresholds::format( $metric, $value ) ); ?>
+					// One block per page, a line per device, in the order the
+					// pages were added.
+					$pages = array();
+					foreach ( $rows as $row ) {
+						$pages[ (int) $row->post_id ][ $row->strategy ] = $row;
+					}
+					foreach ( $pages as $post_id => $devices ) :
+						ksort( $devices );
+						$devices = array_reverse( $devices, true );
+						$first   = true;
+						foreach ( $devices as $device => $row ) :
+							$lab_only = ( VitalLens_PSI_Client::FIELD_NONE === $row->field_source );
+							$prefix   = $lab_only ? 'l_' : 'f_';
+							?>
+							<tr>
+								<?php if ( $first ) : ?>
+									<td rowspan="<?php echo esc_attr( count( $devices ) ); ?>">
+										<span class="vl-table__title"><?php echo esc_html( VitalLens_Content::title_for( $post_id, $row->url ) ); ?></span>
+										<span class="vl-table__sub"><?php echo esc_html( (string) wp_parse_url( $row->url, PHP_URL_PATH ) ); ?></span>
+									</td>
+									<?php $first = false; ?>
+								<?php endif; ?>
+								<td><?php echo esc_html( VitalLens_Content::device_label( $device ) ); ?></td>
+								<td class="vl-hide-sm">
+									<?php
+									if ( empty( $row->check_id ) ) {
+										echo '<span class="vl-muted">' . esc_html__( 'Not checked yet', 'vitallens' ) . '</span>';
+									} else {
+										echo wp_kses_post( VitalLens_View::source_badge( $row->field_source ) );
+									}
+									?>
 								</td>
-							<?php endforeach; ?>
-							<td class="vl-muted vl-hide-sm">
+								<td class="vl-num">
+									<?php echo esc_html( isset( $row->score ) && null !== $row->score ? (int) $row->score : '—' ); ?>
+								</td>
 								<?php
-								if ( ! empty( $row->checked_at ) ) {
-									echo esc_html( date_i18n( get_option( 'date_format' ), strtotime( $row->checked_at . ' UTC' ) ) );
-								} else {
-									echo '—';
-								}
-								?>
-							</td>
-						</tr>
+								foreach ( array( 'LCP', 'INP', 'CLS' ) as $metric ) :
+									$column = $prefix . strtolower( $metric );
+									$value  = isset( $row->$column ) ? $row->$column : null;
+									$colors = VitalLens_Thresholds::verdict_colors( VitalLens_Thresholds::verdict( $metric, $value ) );
+									?>
+									<td class="vl-num" style="color:<?php echo esc_attr( null === $value ? '#83869a' : $colors['text'] ); ?>">
+										<?php echo esc_html( VitalLens_Thresholds::format( $metric, $value ) ); ?>
+									</td>
+								<?php endforeach; ?>
+								<td class="vl-muted vl-hide-sm">
+									<?php
+									if ( ! empty( $row->checked_at ) ) {
+										echo esc_html( date_i18n( get_option( 'date_format' ), strtotime( $row->checked_at . ' UTC' ) ) );
+									} else {
+										echo '—';
+									}
+									?>
+								</td>
+							</tr>
+						<?php endforeach; ?>
 					<?php endforeach; ?>
 					</tbody>
 				</table>

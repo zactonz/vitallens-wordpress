@@ -95,6 +95,14 @@ class VitalLens_Settings {
 			'alert_email'       => '',
 			'batch_size'        => 5,
 
+			// Newly published content is added to the list. Switched off for
+			// installs that predate it (see VitalLens_Store::maybe_upgrade).
+			'auto_track'        => 1,
+			// How many tracked pages auto-adding may reach.
+			'auto_limit'        => 200,
+			// Content types covered. Empty means every type with public URLs.
+			'post_types'        => array(),
+
 			/*
 			 * Off, and it stays off unless somebody goes and ticks it. The
 			 * cost of the other default is a site owner who deleted the
@@ -188,6 +196,21 @@ class VitalLens_Settings {
 		$out['batch_size'] = max( 1, min( 20, $batch ) );
 
 		$out['delete_data'] = empty( $input['delete_data'] ) ? 0 : 1;
+
+		$out['auto_track'] = empty( $input['auto_track'] ) ? 0 : 1;
+
+		$limit             = isset( $input['auto_limit'] ) ? (int) $input['auto_limit'] : (int) $current['auto_limit'];
+		$out['auto_limit'] = max( 10, min( 5000, $limit ) );
+
+		if ( isset( $input['post_types'] ) ) {
+			$viewable = array_keys( VitalLens_Content::viewable_types() );
+			$picked   = array_values( array_intersect( $viewable, array_map( 'sanitize_key', (array) $input['post_types'] ) ) );
+			// All of them ticked, or none, is stored as "everything", so a
+			// content type registered next month is covered too.
+			$out['post_types'] = ( $picked && count( $picked ) < count( $viewable ) ) ? $picked : array();
+		} else {
+			$out['post_types'] = (array) $current['post_types'];
+		}
 
 		return array_merge( $defaults, $out );
 	}

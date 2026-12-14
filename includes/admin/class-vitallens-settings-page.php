@@ -15,6 +15,9 @@ class VitalLens_Settings_Page {
 	/**
 	 * Render, handling a submit first.
 	 *
+	 * The form is normally sent by script; this path is the fallback if the
+	 * script did not load.
+	 *
 	 * @return void
 	 */
 	public static function render() {
@@ -23,22 +26,36 @@ class VitalLens_Settings_Page {
 		}
 
 		$notice = self::maybe_save();
-		$s      = VitalLens_Settings::all();
+		VitalLens_Admin::open_screen( 'settings' );
+		if ( $notice ) {
+			echo '<div class="vl-notice vl-notice--good" role="status"><p>' . esc_html( $notice ) . '</p></div>';
+		}
+		self::content( array() );
+		VitalLens_Admin::close_screen();
+	}
 
+	/**
+	 * This screen takes no query arguments.
+	 *
+	 * @param array $source Query arguments.
+	 * @return array
+	 */
+	public static function args( $source ) {
+		return array();
+	}
+
+	/**
+	 * The screen body.
+	 *
+	 * @param array $args Unused.
+	 * @return void
+	 */
+	public static function content( $args ) {
+		$s = VitalLens_Settings::all();
 		?>
-		<div class="wrap vl-wrap">
 			<h1 class="vl-title"><?php esc_html_e( 'VitalLens settings', 'vitallens' ); ?></h1>
 
-			<?php if ( $notice ) : ?>
-				<div class="vl-notice vl-notice--good" role="status"><p><?php echo esc_html( $notice ); ?></p></div>
-			<?php endif; ?>
-
-			<?php $action = self::action_notice(); ?>
-			<?php if ( $action ) : ?>
-				<div class="vl-notice vl-notice--<?php echo esc_attr( $action['tone'] ); ?>" role="status"><p><?php echo esc_html( $action['text'] ); ?></p></div>
-			<?php endif; ?>
-
-			<form method="post" action="">
+			<form method="post" action="" data-vl-form="save_settings" data-vl-busy="saving">
 				<?php wp_nonce_field( 'vitallens_save_settings', 'vitallens_nonce' ); ?>
 
 				<!-- API key -->
@@ -57,9 +74,9 @@ class VitalLens_Settings_Page {
 							value="<?php echo esc_attr( self::mask( $s['api_key'] ) ); ?>"
 							aria-describedby="vl-key-result"
 						>
-						<button type="button" class="vl-btn vl-btn--ghost" id="vl-test-key"><?php esc_html_e( 'Test key', 'vitallens' ); ?></button>
+						<button type="button" class="vl-btn vl-btn--ghost" data-vl-action="test_key" data-vl-field="api_key" data-vl-busy="testing"><?php esc_html_e( 'Test key', 'vitallens' ); ?></button>
 					</div>
-					<p class="vl-result" id="vl-key-result" role="status" aria-live="polite"></p>
+					<p class="vl-result" id="vl-key-result" data-vl-result role="status" aria-live="polite"></p>
 
 					<p class="vl-help">
 						<?php
@@ -73,7 +90,7 @@ class VitalLens_Settings_Page {
 				</section>
 
 				<!-- schedule -->
-				<section class="vl-card">
+				<section class="vl-card" id="vl-schedule">
 					<h2 class="vl-card__title"><?php esc_html_e( 'Schedule', 'vitallens' ); ?></h2>
 
 					<div class="vl-grid-3">
@@ -130,18 +147,22 @@ class VitalLens_Settings_Page {
 						$pages_per_hour = intdiv( $per_hour, $device_count );
 						printf(
 							esc_html(
-								/* translators: 1: checks in one sweep, 2: checks in an hour, 3: pages covered in an hour. */
-								_n(
-									'A sweep runs every 15 minutes and takes whatever is due, so this is what sets how fast a backlog clears: %1$d checks per run is %2$d an hour, covering %3$d page because each device is checked separately.',
-									'A sweep runs every 15 minutes and takes whatever is due, so this is what sets how fast a backlog clears: %1$d checks per run is %2$d an hour, covering %3$d pages because each device is checked separately.',
-									$pages_per_hour,
-									'vitallens'
-								)
+								/* translators: 1: checks in one sweep, 2: checks in an hour. */
+								__( 'A sweep runs every 15 minutes and takes whatever is due, so this is what sets how fast a backlog clears: %1$d checks per run is %2$d an hour.', 'vitallens' )
 							),
 							(int) $s['batch_size'],
-							(int) $per_hour,
-							(int) $pages_per_hour
+							(int) $per_hour
 						);
+						if ( $device_count > 1 ) {
+							echo ' ';
+							printf(
+								esc_html(
+									/* translators: %d: pages covered in an hour. */
+									_n( 'With both devices on, that covers %d page.', 'With both devices on, that covers %d pages.', $pages_per_hour, 'vitallens' )
+								),
+								(int) $pages_per_hour
+							);
+						}
 						?>
 					</p>
 
@@ -170,6 +191,9 @@ class VitalLens_Settings_Page {
 					<?php self::render_schedule_status(); ?>
 					<?php self::render_cron_help(); ?>
 				</section>
+
+				<!-- content -->
+				<?php self::render_content_types( $s ); ?>
 
 				<!-- alerts -->
 				<section class="vl-card">
@@ -201,11 +225,17 @@ class VitalLens_Settings_Page {
 						<?php
 						printf(
 							/* translators: %s: the wp_mail() function name. */
-							esc_html__( 'Sent with %s, so it follows whatever SMTP plugin you already use.', 'vitallens' ),
+							esc_html__( 'Sent with %s, so it follows whatever SMTP plugin you already use. Pages already failing when first measured are listed in one summary; after that you hear about changes.', 'vitallens' ),
 							'<code>wp_mail()</code>'
 						);
 						?>
 					</p>
+					<div class="vl-run-row">
+						<span class="vl-run-row__text"><?php esc_html_e( 'Check that mail reaches you. Saved settings are used.', 'vitallens' ); ?></span>
+						<button type="button" class="vl-btn vl-btn--ghost" data-vl-action="test_email" data-vl-busy="sending" data-vl-reload><?php esc_html_e( 'Send test email', 'vitallens' ); ?></button>
+					</div>
+					<p class="vl-result" data-vl-result role="status" aria-live="polite"></p>
+					<?php self::render_mail_log(); ?>
 				</section>
 
 				<!-- data -->
@@ -230,17 +260,16 @@ class VitalLens_Settings_Page {
 					</label>
 
 					<p class="vl-help">
-						<?php esc_html_e( 'Want a copy before you change anything? Dashboard → Export → Download CSV gives you every tracked page, and each page’s own report exports its full history.', 'vitallens' ); ?>
+						<?php esc_html_e( 'Want a copy before you change anything? Dashboard → Export → Download CSV gives you every tracked page, and each page’s own report exports its full history. The site-wide trend keeps one summary a day and is not affected by how long individual checks are kept.', 'vitallens' ); ?>
 					</p>
 
 					<?php self::render_backups(); ?>
 				</section>
 
-				<p>
+				<p class="vl-save">
 					<button type="submit" class="vl-btn vl-btn--primary"><?php esc_html_e( 'Save changes', 'vitallens' ); ?></button>
 				</p>
 			</form>
-		</div>
 		<?php
 	}
 
@@ -264,9 +293,9 @@ class VitalLens_Settings_Page {
 						<?php esc_html_e( 'Written automatically every time VitalLens is deactivated — the step before every delete — and kept in your uploads folder, which deleting the plugin does not touch. The last five are kept. Your API key is never included.', 'vitallens' ); ?>
 					</span>
 				</div>
-				<a class="vl-btn vl-btn--ghost" href="<?php echo esc_url( VitalLens_Backup::action_url( 'create' ) ); ?>">
+				<button type="button" class="vl-btn vl-btn--ghost" data-vl-action="backup" data-do="create" data-vl-reload>
 					<?php esc_html_e( 'Back up now', 'vitallens' ); ?>
-				</a>
+				</button>
 			</div>
 
 			<?php if ( ! $backups ) : ?>
@@ -279,10 +308,16 @@ class VitalLens_Settings_Page {
 								<strong><?php echo esc_html( date_i18n( get_option( 'date_format' ) . ', ' . get_option( 'time_format' ), $backup['time'] ) ); ?></strong>
 								<span class="vl-muted"><?php echo esc_html( size_format( $backup['size'] ) ); ?></span>
 							</span>
-							<a class="vl-btn vl-btn--ghost" href="<?php echo esc_url( VitalLens_Backup::action_url( 'restore', $backup['file'] ) ); ?>"
-								data-vl-confirm="<?php esc_attr_e( 'Restore this backup? Pages and checks already here are kept — anything missing is added back.', 'vitallens' ); ?>">
-								<?php esc_html_e( 'Restore', 'vitallens' ); ?>
-							</a>
+							<span class="vl-backups__actions">
+								<button type="button" class="vl-btn vl-btn--ghost" data-vl-action="backup" data-do="restore" data-file="<?php echo esc_attr( $backup['file'] ); ?>" data-vl-reload
+									data-vl-confirm="<?php esc_attr_e( 'Restore this backup? Pages and checks already here are kept — anything missing is added back.', 'vitallens' ); ?>">
+									<?php esc_html_e( 'Restore', 'vitallens' ); ?>
+								</button>
+								<button type="button" class="vl-btn vl-btn--ghost vl-btn--danger" data-vl-action="backup" data-do="delete" data-file="<?php echo esc_attr( $backup['file'] ); ?>" data-vl-reload
+									data-vl-confirm="<?php esc_attr_e( 'Delete this backup permanently? This cannot be undone.', 'vitallens' ); ?>">
+									<?php esc_html_e( 'Delete', 'vitallens' ); ?>
+								</button>
+							</span>
 						</li>
 					<?php endforeach; ?>
 				</ul>
@@ -292,52 +327,123 @@ class VitalLens_Settings_Page {
 	}
 
 	/**
-	 * What came back from a backup or restore.
+	 * What a restore put back, in words.
 	 *
-	 * @return array{text: string, tone: string}|null
+	 * @param int $tracked Pages restored.
+	 * @param int $checks  Checks restored.
+	 * @return string
 	 */
-	private static function action_notice() {
-		// phpcs:disable WordPress.Security.NonceVerification.Recommended -- display only, the action itself was nonced.
-		$msg = isset( $_GET['vitallens_msg'] ) ? sanitize_key( wp_unslash( $_GET['vitallens_msg'] ) ) : '';
-		// phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- decoded first, then sanitised: sanitize_text_field() is the outermost call, so nothing reaches $detail unsanitised.
-		$detail = isset( $_GET['vitallens_detail'] ) ? sanitize_text_field( rawurldecode( wp_unslash( $_GET['vitallens_detail'] ) ) ) : '';
-		$tracked = isset( $_GET['vitallens_t'] ) ? (int) $_GET['vitallens_t'] : 0;
-		$checks = isset( $_GET['vitallens_c'] ) ? (int) $_GET['vitallens_c'] : 0;
-		// phpcs:enable WordPress.Security.NonceVerification.Recommended
+	public static function restored_message( $tracked, $checks ) {
+		return sprintf(
+			/* translators: 1: "3 tracked pages", 2: "9 stored checks". */
+			__( 'Restored %1$s and %2$s. Anything already here was left alone.', 'vitallens' ),
+			sprintf(
+				/* translators: %d: number of pages. */
+				_n( '%d tracked page', '%d tracked pages', $tracked, 'vitallens' ),
+				$tracked
+			),
+			sprintf(
+				/* translators: %d: number of checks. */
+				_n( '%d stored check', '%d stored checks', $checks, 'vitallens' ),
+				$checks
+			)
+		);
+	}
 
-		switch ( $msg ) {
-			case 'backed_up':
-				return array(
-					'text' => __( 'Backup written to your uploads folder.', 'vitallens' ),
-					'tone' => 'good',
-				);
-			case 'restored':
-				return array(
-					'text' => sprintf(
-						/* translators: 1: "3 tracked pages", 2: "9 stored checks". */
-						__( 'Restored %1$s and %2$s. Anything already here was left alone.', 'vitallens' ),
-						sprintf(
-							/* translators: %d: number of pages. */
-							_n( '%d tracked page', '%d tracked pages', $tracked, 'vitallens' ),
-							$tracked
-						),
-						sprintf(
-							/* translators: %d: number of checks. */
-							_n( '%d stored check', '%d stored checks', $checks, 'vitallens' ),
-							$checks
-						)
-					),
-					'tone' => 'good',
-				);
-			case 'backup_failed':
-			case 'restore_failed':
-				return array(
-					'text' => '' !== $detail ? $detail : __( 'That did not work.', 'vitallens' ),
-					'tone' => 'bad',
-				);
+	/**
+	 * Which content is monitored, and whether new content joins the list.
+	 *
+	 * @param array $s Settings.
+	 * @return void
+	 */
+	private static function render_content_types( $s ) {
+		$types  = VitalLens_Content::viewable_types();
+		$chosen = (array) $s['post_types'];
+		?>
+		<section class="vl-card" id="vl-content">
+			<h2 class="vl-card__title"><?php esc_html_e( 'Content', 'vitallens' ); ?></h2>
+			<p class="vl-card__sub"><?php esc_html_e( 'Anything with a public address can be monitored, including your own post types.', 'vitallens' ); ?></p>
+
+			<fieldset class="vl-label vl-devices">
+				<legend><?php esc_html_e( 'Show these types', 'vitallens' ); ?></legend>
+				<input type="hidden" name="post_types[]" value="">
+				<?php foreach ( $types as $slug => $label ) : ?>
+					<label class="vl-check">
+						<input type="checkbox" name="post_types[]" value="<?php echo esc_attr( $slug ); ?>" <?php checked( ! $chosen || in_array( $slug, $chosen, true ) ); ?>>
+						<?php echo esc_html( $label ); ?>
+					</label>
+				<?php endforeach; ?>
+			</fieldset>
+
+			<label class="vl-alert <?php echo ! empty( $s['auto_track'] ) ? 'is-on' : ''; ?>">
+				<input type="checkbox" name="auto_track" value="1" <?php checked( ! empty( $s['auto_track'] ) ); ?>>
+				<span>
+					<strong><?php esc_html_e( 'Track new content automatically', 'vitallens' ); ?></strong>
+					<span class="vl-alert__sub"><?php esc_html_e( 'When something of the types above is published, including a scheduled post going live, add it on your chosen devices.', 'vitallens' ); ?></span>
+				</span>
+			</label>
+
+			<div class="vl-grid-3 vl-content__limit">
+				<label class="vl-label">
+					<span><?php esc_html_e( 'Stop adding automatically at (pages)', 'vitallens' ); ?></span>
+					<input type="number" name="auto_limit" class="vl-input" min="10" max="5000" step="10" value="<?php echo esc_attr( (int) $s['auto_limit'] ); ?>">
+				</label>
+			</div>
+		</section>
+		<?php
+	}
+
+	/**
+	 * The last emails and whether each one was accepted for sending.
+	 *
+	 * @return void
+	 */
+	private static function render_mail_log() {
+		$log = array_slice( VitalLens_Alerts::recent(), 0, 8 );
+		if ( ! $log ) {
+			echo '<p class="vl-help">' . esc_html__( 'No email has been sent yet.', 'vitallens' ) . '</p>';
+			return;
 		}
-
-		return null;
+		?>
+		<div class="vl-scroll">
+		<table class="vl-table vl-table--log">
+			<caption class="screen-reader-text"><?php esc_html_e( 'Recent emails', 'vitallens' ); ?></caption>
+			<thead>
+				<tr>
+					<th scope="col"><?php esc_html_e( 'When', 'vitallens' ); ?></th>
+					<th scope="col"><?php esc_html_e( 'Email', 'vitallens' ); ?></th>
+					<th scope="col"><?php esc_html_e( 'Result', 'vitallens' ); ?></th>
+				</tr>
+			</thead>
+			<tbody>
+			<?php foreach ( $log as $entry ) : ?>
+				<tr>
+					<td class="vl-muted">
+						<?php
+						/* translators: %s: human-readable duration. */
+						printf( esc_html__( '%s ago', 'vitallens' ), esc_html( human_time_diff( (int) $entry['time'], time() ) ) );
+						?>
+					</td>
+					<td>
+						<span class="vl-table__title"><?php echo esc_html( $entry['subject'] ); ?></span>
+						<span class="vl-table__sub"><?php echo esc_html( $entry['to'] ); ?></span>
+					</td>
+					<td>
+						<?php if ( ! empty( $entry['sent'] ) ) : ?>
+							<span class="vl-badge vl-badge--good"><?php esc_html_e( 'Handed to mail server', 'vitallens' ); ?></span>
+						<?php else : ?>
+							<span class="vl-badge vl-badge--warn"><?php esc_html_e( 'Failed', 'vitallens' ); ?></span>
+							<?php if ( ! empty( $entry['error'] ) ) : ?>
+								<span class="vl-table__sub"><?php echo esc_html( $entry['error'] ); ?></span>
+							<?php endif; ?>
+						<?php endif; ?>
+					</td>
+				</tr>
+			<?php endforeach; ?>
+			</tbody>
+		</table>
+		</div>
+		<?php
 	}
 
 	/**
@@ -417,9 +523,8 @@ class VitalLens_Settings_Page {
 					<strong><?php esc_html_e( 'That is overdue — the schedule may have stopped.', 'vitallens' ); ?></strong>
 				<?php endif; ?>
 			</span>
-			<button type="button" class="vl-btn vl-btn--ghost" id="vl-run-now"><?php esc_html_e( 'Run now', 'vitallens' ); ?></button>
+			<button type="button" class="vl-btn vl-btn--ghost" data-vl-run<?php disabled( ! VitalLens_Settings::has_key() || ! VitalLens_Store::count_active() ); ?>><?php esc_html_e( 'Run now', 'vitallens' ); ?></button>
 		</div>
-		<p class="vl-result" id="vl-run-result" role="status" aria-live="polite"></p>
 		<?php
 	}
 

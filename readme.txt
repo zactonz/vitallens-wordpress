@@ -4,7 +4,7 @@ Tags: core web vitals, pagespeed, performance, lcp, inp
 Requires at least: 6.2
 Tested up to: 7.2
 Requires PHP: 7.4
-Stable tag: 1.0.1
+Stable tag: 1.1.0
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -12,7 +12,7 @@ Track Core Web Vitals for the pages you choose, keep the history, and get told b
 
 == Description ==
 
-VitalLens checks the pages you pick against Google PageSpeed Insights on a schedule, stores every result, and shows you what changed over time.
+VitalLens checks the pages you pick against Google PageSpeed Insights on a schedule, stores every result, and shows you what changed over time, for one page and for the whole site.
 
 **Real-user data where Google has it, a lab test where it doesn't — and it always says which.**
 
@@ -20,15 +20,20 @@ Google publishes real-user measurements (CrUX) only for URLs with enough traffic
 
 = What you get =
 
-* A **two-dot column** on your Posts and Pages lists — a filled disc for real visitors, a ring for the lab test. Hover either for the latest LCP, INP and CLS.
+* A **two-dot column** on your Posts, Pages and custom post type lists — a filled disc for real visitors, a ring for the lab test. Hover either for the latest LCP, INP and CLS on mobile and desktop, or start tracking from the list.
 * A **dashboard** that states the situation in a sentence, including when the situation is "nothing has run".
+* A **site-wide trend** — the share of pages passing, the average Lighthouse score and typical LCP, INP and CLS, day by day, so you can see whether the site is getting better or worse.
+* **Fix once, help many** — the causes that affect the most pages, so a theme or plugin problem is fixed once rather than page by page.
+* **One row per page**, with mobile and desktop side by side and tracking switched on or off for each.
+* **How many visits were good, need work or were poor**, under each real-user figure.
+* **New content tracked automatically** when it is published, scheduled posts included, if you switch it on.
 * **The cause, not just the symptom** — which element moved, what moved it, and how much of the score it accounts for. "CLS 0.16" names the metric; "a 0.162 shift on div.np-maker-layout, caused by an image with no explicit size and two web fonts" is something you can go and fix.
 * **History** for every tracked page, built from your own stored checks, with the failing threshold drawn on the chart and a readout on hover or arrow keys.
-* **Email alerts** that fire *before* a page crosses a threshold, not only after.
+* **Email alerts** that fire *before* a page crosses a threshold, not only after, with one summary of pages already failing when first measured, a test button and a log of what was sent.
 * **Check now** on any page's report, so a page you have just fixed is re-measured immediately instead of waiting for the next scheduled run.
 * A **dashboard widget**, switched on and off from Screen Options like any other.
 * **Export** — a branded, printable report you can save as a PDF, and CSV of either every tracked page or one page's whole history.
-* **Backups** written automatically to your uploads folder whenever the plugin is deactivated, with one-click restore.
+* **Backups** written automatically to your uploads folder whenever the plugin is deactivated, with one-click restore and delete.
 
 = Alerts that earn their send =
 
@@ -48,15 +53,15 @@ VitalLens talks to Google directly using your own PageSpeed Insights API key. It
 == Installation ==
 
 1. Install and activate the plugin.
-2. Go to **VitalLens → Settings** and paste a Google PageSpeed Insights API key. The Test key button tells you immediately if it works.
-3. Go to **VitalLens → Tracked pages** and choose what to watch. The screen shows exactly how many API calls your selection will cost per run.
-4. That is it. The first check runs within the hour.
+2. Open **VitalLens**. Paste a Google PageSpeed Insights API key and press Test and save.
+3. Go to **VitalLens → Tracked pages** and choose what to watch, on mobile, desktop or both. The screen shows how many API calls your selection costs.
+4. That is it. The first check runs within the hour, or press **Run checks now** on the dashboard.
 
 == External services ==
 
 This plugin connects to the Google PageSpeed Insights API to measure Core Web Vitals for the pages you choose to track. That measurement is what the plugin does, so the service is required rather than optional.
 
-**What is sent, and when.** Every scheduled check sends one request per tracked page per device strategy. Each request carries the public URL of that page and the Google API key you entered in Settings. The same request is sent when you press **Test key** in Settings, when you press **Run checks now** on the dashboard, and when you press **Check now** on a page's report. Nothing else leaves your site: no post content, no visitor data, no personal information, and nothing is sent to Zactonz or to any server of ours.
+**What is sent, and when.** Every scheduled check sends one request per tracked page per device strategy. Each request carries the public URL of that page and the Google API key you entered in Settings. If you switch on automatic tracking, newly published content is added to the tracked pages, so its URL is sent in the same way. The same request is sent when you press **Test key** or **Test and save**, when you press **Run checks now**, and when you press **Check now** on a page's report. Nothing else leaves your site: no post content, no visitor data, no personal information, and nothing is sent to Zactonz or to any server of ours.
 
 **Where it goes.** https://www.googleapis.com/pagespeedonline/v5/runPagespeed
 
@@ -72,6 +77,18 @@ PageSpeed Insights API documentation: https://developers.google.com/speed/docs/i
 
 Google only publishes real-user data for URLs with enough traffic. Those pages are still checked, but what comes back is one simulated load rather than what your visitors experienced. VitalLens says so rather than mixing the two.
 
+= Why did I not get an email about a failing page? =
+
+Alerts are about changes. A page that was already failing when it was first measured is listed in one summary email; after that you hear when something changes. Settings has a **Send test email** button and a log of recent emails with the error if WordPress could not send one. Many hosts need an SMTP plugin before mail from PHP is delivered.
+
+= Does it work with my custom post types? =
+
+Yes. Anything with a public URL can be tracked, and Settings lets you choose which types appear. If your front page lists your latest posts, the home page can be tracked too.
+
+= Are new posts tracked automatically? =
+
+If you switch it on under Settings → Content. It is on for new installs and off after an update, because each tracked page uses your API quota. It stops at a limit you can change.
+
 = Checks have stopped running. Why? =
 
 WP-Cron only fires when somebody visits your site, so on a quiet site it drifts or stalls. VitalLens flags an overdue run on the dashboard instead of letting the gap pass unnoticed. Settings gives you a real cron command, with the paths already filled in for your install.
@@ -84,7 +101,7 @@ That last one is deliberate. A plugin that bundles a PDF engine ships two or thr
 
 = How much does it cost in API calls? =
 
-One call per page per device, per run. Thirty pages on mobile and desktop checked daily is about 1,800 calls a month, against a free allowance of 25,000 a day. The Tracked pages screen shows the figure for your own selection before you save it.
+One call per page per device, each time it is checked. Thirty pages on mobile and desktop checked daily is about 1,800 calls a month, against a free allowance of 25,000 a day. The Tracked pages screen shows the figure for your own selection before you save it.
 
 = Does it slow down my site? =
 
@@ -105,6 +122,25 @@ If you genuinely want the tables gone, there is a tick box on the Settings scree
 5. The site-wide report: every tracked page in one table, ready to print or save as a PDF.
 
 == Changelog ==
+
+= 1.1.0 =
+* Added: a site-wide trend on the dashboard, from one summary per day, filled in from the checks you already have.
+* Added: "Fix once, help many", the causes found on the most pages.
+* Added: the share of visits that were good, needed work or were poor, under each real-user figure.
+* Added: newly published content can be tracked automatically, scheduled posts included. On for new installs; off after updating until you switch it on.
+* Added: delete a backup.
+* Added: choose which content types are monitored, and track the home page when it lists your latest posts.
+* Added: send a test email, and a log of recent emails with any error.
+* Changed: one row per page everywhere, with mobile and desktop side by side and tracking switched on or off for each device.
+* Changed: screens update without reloading. Run checks now checks one page at a time with progress, so it cannot time out.
+* Fixed: a new install showed no way to the API key, and Export and Run checks now were active with nothing to act on.
+* Fixed: a page already failing when first measured was never emailed about. It is now listed in a summary, and one email names every metric that changed instead of only the first.
+* Fixed: a page whose permalink changed went on being measured at its old address.
+* Fixed: unpublished and trashed pages were still checked and counted.
+* Fixed: the "checks have stopped" email could not be sent when the schedule had died, and could be sent wrongly after adding a key or reactivating.
+* Fixed: restoring a backup turned every diagnosed cause into an unexplained opportunity.
+* Fixed: a page title starting with "=" could run as a formula when a CSV export was opened in a spreadsheet.
+
 
 = 1.0.1 =
 * Fixed: the dashboard counted measurements and called them pages. The plugin stores one row per page per device, so a site tracking 38 pages on mobile and desktop was told "1 of 76 pages is failing" -- while the Tracked pages screen, which counts posts, said 38 at the same moment. The dashboard now counts pages, and a page that fails on one device is counted once rather than twice. The list of pages needing attention still shows the device, because a page failing on mobile and passing on desktop is a real difference worth seeing.
@@ -166,3 +202,8 @@ published; they are kept here because they record what changed and why.
 
 = 0.1.0 =
 * First release.
+
+== Upgrade Notice ==
+
+= 1.1.0 =
+One row per page with per-device tracking, a site-wide trend, and fixes to alert email. Your history is kept.

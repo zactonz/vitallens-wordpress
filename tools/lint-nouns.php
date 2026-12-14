@@ -41,6 +41,12 @@ const FOLDED = array(
 	'$tracked',
 	// COUNT(DISTINCT post_id).
 	'VitalLens_Store::count_active_pages()',
+	"\$state['origin_only']",
+	// Distinct post ids: the page limit for auto-tracking, the ticked rows in
+	// a bulk action, and failing pages in the summary email.
+	'$auto_limit',
+	'$page_count',
+	'$failing_pages',
 	// Checks an hour divided by the device count, so pages an hour. Not a row
 	// count at all - it is derived from the batch setting, never from a query.
 	'$pages_per_hour',

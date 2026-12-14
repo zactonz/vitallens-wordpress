@@ -39,11 +39,10 @@ class VitalLens_Posts_Column {
 	 * @return void
 	 */
 	public static function register() {
-		$types = get_post_types( array( 'public' => true ), 'names' );
-		foreach ( $types as $type ) {
-			if ( 'attachment' === $type ) {
-				continue;
-			}
+		if ( ! current_user_can( VitalLens_Admin::CAPABILITY ) ) {
+			return;
+		}
+		foreach ( array_keys( VitalLens_Content::monitored_types() ) as $type ) {
 			add_filter( "manage_{$type}_posts_columns", array( __CLASS__, 'add_column' ) );
 			add_action( "manage_{$type}_posts_custom_column", array( __CLASS__, 'render' ), 10, 2 );
 		}
@@ -110,74 +109,117 @@ class VitalLens_Posts_Column {
 			echo wp_kses_post( VitalLens_View::dot( VitalLens_Thresholds::UNKNOWN, false, 13 ) );
 			echo '<span class="screen-reader-text">' . esc_html__( 'Not tracked', 'vitallens' ) . '</span>';
 			echo '</span>';
+			if ( VitalLens_Content::is_trackable( $post_id ) ) {
+				printf(
+					'<button type="button" class="button-link vl-col__track" data-vl-track data-post="%1$d" data-device="all" data-on="1" data-vl-column aria-label="%2$s">%3$s</button>',
+					(int) $post_id,
+					/* translators: %s: post title. */
+					esc_attr( sprintf( __( 'Track %s', 'vitallens' ), VitalLens_Content::title_for( $post_id ) ) ),
+					esc_html__( 'Track', 'vitallens' )
+				);
+			}
 			return;
 		}
 
-		// Prefer the device the user is actually tracking; mobile first,
-		// because that is the one Google ranks on.
-		$row = isset( $post['mobile'] ) ? $post['mobile'] : reset( $post );
-
 		echo '<span class="vl-col">';
-		self::dot_link( $row, true );
-		self::dot_link( $row, false );
+		self::dot_link( $post_id, $post, true );
+		self::dot_link( $post_id, $post, false );
 		echo '</span>';
 	}
 
 	/**
-	 * One circle: a link to the report, with its numbers in a hover card.
+	 * One circle: a link to the report, with each device's numbers on hover.
 	 *
-	 * @param object $row   Tracked row joined with its newest check.
-	 * @param bool   $field True for the field disc, false for the lab ring.
+	 * The colour is the worst of the devices tracked. Showing mobile alone
+	 * meant a page failing only on desktop wore a green dot.
+	 *
+	 * @param int   $post_id Post id.
+	 * @param array $devices Tracked rows keyed by device.
+	 * @param bool  $field   True for the field disc, false for the lab ring.
 	 * @return void
 	 */
-	private static function dot_link( $row, $field ) {
-		$has_check = ! empty( $row->field_source );
+	private static function dot_link( $post_id, $devices, $field ) {
+		$rank    = array(
+			VitalLens_Thresholds::UNKNOWN => 0,
+			VitalLens_Thresholds::GOOD    => 1,
+			VitalLens_Thresholds::NEEDS   => 2,
+			VitalLens_Thresholds::POOR    => 3,
+		);
+		$worst   = VitalLens_Thresholds::UNKNOWN;
+		$spoken  = array();
+		$card    = '';
+		$open    = '';
+		$checked = false;
 
-		if ( $field ) {
-			$none = ( ! $has_check || VitalLens_PSI_Client::FIELD_NONE === $row->field_source );
-			$metrics = array(
-				'LCP' => isset( $row->f_lcp ) ? $row->f_lcp : null,
-				'INP' => isset( $row->f_inp ) ? $row->f_inp : null,
-				'CLS' => isset( $row->f_cls ) ? $row->f_cls : null,
-			);
-			$heading = $none
-				? __( 'No real-user data', 'vitallens' )
-				: ( VitalLens_PSI_Client::FIELD_ORIGIN === $row->field_source
-					? __( 'Whole site · 28d', 'vitallens' )
-					: __( 'Real visitors · 28d', 'vitallens' ) );
-			$foot    = $none
-				? __( 'Google needs more traffic on this URL', 'vitallens' )
-				: __( 'Open report & history', 'vitallens' );
-		} else {
-			$none    = ! $has_check;
-			$metrics = array(
-				'LCP' => isset( $row->l_lcp ) ? $row->l_lcp : null,
-				'TBT' => isset( $row->l_tbt ) ? $row->l_tbt : null,
-				'CLS' => isset( $row->l_cls ) ? $row->l_cls : null,
-			);
-			$heading = __( 'Lab · Lighthouse', 'vitallens' );
-			$foot    = $has_check ? __( 'Open report & history', 'vitallens' ) : __( 'Not checked yet', 'vitallens' );
+		foreach ( VitalLens_Content::devices() as $device ) {
+			if ( empty( $devices[ $device ] ) ) {
+				continue;
+			}
+			$row     = $devices[ $device ];
+			$label   = VitalLens_Content::device_label( $device );
+			$has     = ! empty( $row->field_source );
+			$checked = $checked || $has;
+
+			if ( $field ) {
+				$none    = ( ! $has || VitalLens_PSI_Client::FIELD_NONE === $row->field_source );
+				$metrics = array(
+					'LCP' => isset( $row->f_lcp ) ? $row->f_lcp : null,
+					'INP' => isset( $row->f_inp ) ? $row->f_inp : null,
+					'CLS' => isset( $row->f_cls ) ? $row->f_cls : null,
+				);
+				$note    = $none
+					? __( 'No real-user data', 'vitallens' )
+					: ( VitalLens_PSI_Client::FIELD_ORIGIN === $row->field_source ? __( 'whole site', 'vitallens' ) : '' );
+			} else {
+				$none    = ! $has;
+				$metrics = array(
+					'LCP' => isset( $row->l_lcp ) ? $row->l_lcp : null,
+					'TBT' => isset( $row->l_tbt ) ? $row->l_tbt : null,
+					'CLS' => isset( $row->l_cls ) ? $row->l_cls : null,
+				);
+				$note    = $none ? __( 'Not checked yet', 'vitallens' ) : '';
+			}
+
+			$verdict = $none ? VitalLens_Thresholds::UNKNOWN : self::worst( $metrics );
+			if ( $rank[ $verdict ] >= $rank[ $worst ] && ! $none ) {
+				$worst = $verdict;
+				$open  = $device;
+			}
+
+			$card .= '<span class="vl-tip__device">' . esc_html( $label . ( $note ? ' · ' . $note : '' ) ) . '</span>';
+			$parts = array();
+			if ( ! $none ) {
+				if ( ! $field && null !== $row->score ) {
+					$card .= '<span class="vl-tip__row"><span>' . esc_html__( 'Score', 'vitallens' ) . '</span><strong>' . esc_html( (int) $row->score ) . '</strong></span>';
+				}
+				foreach ( $metrics as $metric => $value ) {
+					$colors = VitalLens_Thresholds::verdict_colors( VitalLens_Thresholds::verdict( $metric, $value ) );
+					$card  .= '<span class="vl-tip__row"><span>' . esc_html( $metric ) . '</span>';
+					$card  .= '<strong style="color:' . esc_attr( null === $value ? '#8d90a1' : $colors['fill'] ) . '">';
+					$card  .= esc_html( VitalLens_Thresholds::format( $metric, $value ) );
+					$card  .= '</strong></span>';
+					if ( null !== $value ) {
+						$parts[] = $metric . ' ' . VitalLens_Thresholds::format( $metric, $value );
+					}
+				}
+			}
+			$spoken[] = $label . ': ' . ( $none ? $note : VitalLens_Thresholds::verdict_label( $verdict ) . ', ' . implode( ', ', $parts ) );
 		}
 
-		$verdict = self::worst( $metrics );
-		$label   = self::aria_label( $field, $verdict, $metrics, $none );
+		$source = $field ? __( 'Real-user data', 'vitallens' ) : __( 'Lab test', 'vitallens' );
+		$aria   = sprintf(
+			/* translators: 1: data source, 2: per-device results. */
+			__( '%1$s. %2$s. Open the report.', 'vitallens' ),
+			$source,
+			implode( '. ', $spoken )
+		);
 
-		echo '<a class="vl-dot" href="' . esc_url( VitalLens_View::detail_url( $row->tracked_id ) ) . '" aria-label="' . esc_attr( $label ) . '">';
-		echo wp_kses_post( VitalLens_View::dot( $none ? VitalLens_Thresholds::UNKNOWN : $verdict, $field, 13 ) );
-
+		echo '<a class="vl-dot" href="' . esc_url( VitalLens_View::detail_url( $post_id, $open ) ) . '" aria-label="' . esc_attr( $aria ) . '">';
+		echo wp_kses_post( VitalLens_View::dot( $worst, $field, 13 ) );
 		echo '<span class="vl-tip" role="tooltip"><span class="vl-tip__card">';
-		echo '<span class="vl-tip__head">' . esc_html( $heading ) . '</span>';
-		if ( ! empty( $row->score ) && ! $field ) {
-			echo '<span class="vl-tip__row"><span>' . esc_html__( 'Score', 'vitallens' ) . '</span><strong>' . esc_html( (int) $row->score ) . '</strong></span>';
-		}
-		foreach ( $metrics as $metric => $value ) {
-			$colors = VitalLens_Thresholds::verdict_colors( VitalLens_Thresholds::verdict( $metric, $value ) );
-			echo '<span class="vl-tip__row"><span>' . esc_html( $metric ) . '</span>';
-			echo '<strong style="color:' . esc_attr( null === $value ? '#8d90a1' : $colors['fill'] ) . '">';
-			echo esc_html( VitalLens_Thresholds::format( $metric, $value ) );
-			echo '</strong></span>';
-		}
-		echo '<span class="vl-tip__foot">' . esc_html( $foot ) . '</span>';
+		echo '<span class="vl-tip__head">' . esc_html( $field ? __( 'Real visitors · 28 days', 'vitallens' ) : __( 'Lab · Lighthouse', 'vitallens' ) ) . '</span>';
+		echo wp_kses_post( $card );
+		echo '<span class="vl-tip__foot">' . esc_html( $checked ? __( 'Open report & history', 'vitallens' ) : __( 'Not checked yet', 'vitallens' ) ) . '</span>';
 		echo '</span></span></a>';
 	}
 
@@ -205,44 +247,6 @@ class VitalLens_Posts_Column {
 			}
 		}
 		return $worst;
-	}
-
-	/**
-	 * A spoken description of a dot.
-	 *
-	 * Colour cannot be the only carrier of meaning, and a tooltip that only
-	 * answers to a mouse is invisible to anyone tabbing — so the numbers go
-	 * into the accessible name as well as the card.
-	 *
-	 * @param bool   $field   Field or lab.
-	 * @param string $verdict Worst verdict.
-	 * @param array  $metrics Values.
-	 * @param bool   $none    Whether there is no data at all.
-	 * @return string
-	 */
-	private static function aria_label( $field, $verdict, $metrics, $none ) {
-		$source = $field ? __( 'Real-user data', 'vitallens' ) : __( 'Lab test', 'vitallens' );
-
-		if ( $none ) {
-			return $field
-				? __( 'No real-user data for this URL. Open the report.', 'vitallens' )
-				: __( 'Not checked yet. Open the report.', 'vitallens' );
-		}
-
-		$parts = array();
-		foreach ( $metrics as $metric => $value ) {
-			if ( null !== $value ) {
-				$parts[] = $metric . ' ' . VitalLens_Thresholds::format( $metric, $value );
-			}
-		}
-
-		return sprintf(
-			/* translators: 1: data source, 2: verdict, 3: metric values. */
-			__( '%1$s: %2$s. %3$s. Open the report.', 'vitallens' ),
-			$source,
-			VitalLens_Thresholds::verdict_label( $verdict ),
-			implode( ', ', $parts )
-		);
 	}
 
 	/**

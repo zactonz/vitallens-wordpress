@@ -73,13 +73,35 @@ class VitalLens_Export {
 			if ( ! $tracked ) {
 				wp_die( esc_html__( 'That page is not being tracked.', 'vitallens' ), 404 );
 			}
+			if ( ! VitalLens_Store::latest_check( $tracked_id ) ) {
+				self::nothing_to_export();
+			}
 			self::send(
-				self::filename( sanitize_title( VitalLens_Dashboard_Page::title_for( $tracked ) ) . '-history' ),
+				self::filename( sanitize_title( VitalLens_Content::title_for( $tracked->post_id, $tracked->url ) ) . '-history' ),
 				self::history_rows( $tracked )
 			);
 		}
 
+		if ( ! VitalLens_Store::has_results() ) {
+			self::nothing_to_export();
+		}
 		self::send( self::filename( 'core-web-vitals' ), self::portfolio_rows() );
+	}
+
+	/**
+	 * Say why there is no file, instead of sending one with only headings.
+	 *
+	 * @return void
+	 */
+	private static function nothing_to_export() {
+		wp_die(
+			esc_html__( 'There is nothing to export yet: no check has completed.', 'vitallens' ),
+			esc_html__( 'Nothing to export', 'vitallens' ),
+			array(
+				'response'  => 200,
+				'back_link' => true,
+			)
+		);
 	}
 
 	/**
@@ -108,9 +130,9 @@ class VitalLens_Export {
 
 		foreach ( VitalLens_Store::latest_for_all() as $row ) {
 			$rows[] = array(
-				VitalLens_Dashboard_Page::title_for( $row ),
+				VitalLens_Content::title_for( $row->post_id, $row->url ),
 				$row->url,
-				$row->strategy,
+				VitalLens_Content::device_label( $row->strategy ),
 				empty( $row->checked_at ) ? '' : $row->checked_at,
 				self::source_label( isset( $row->field_source ) ? $row->field_source : '' ),
 				self::row_verdict( $row ),
@@ -250,6 +272,23 @@ class VitalLens_Export {
 	}
 
 	/**
+	 * Stop a spreadsheet running a cell as a formula.
+	 *
+	 * A page title is whatever its author typed, and "=HYPERLINK(...)" in a
+	 * title would execute when the export is opened.
+	 *
+	 * @param mixed $cell Cell value.
+	 * @return string
+	 */
+	public static function defuse( $cell ) {
+		$cell = (string) $cell;
+		if ( '' !== $cell && false !== strpos( "=+-@\t\r", $cell[0] ) ) {
+			return "'" . $cell;
+		}
+		return $cell;
+	}
+
+	/**
 	 * A filename that says what it is and when it was taken.
 	 *
 	 * @param string $stem Leading part.
@@ -298,7 +337,7 @@ class VitalLens_Export {
 			 * value: RFC 4180 escapes a quote by doubling it, not with a
 			 * backslash, and the backslash default mangles Windows paths.
 			 */
-			fputcsv( $out, $row, ',', '"', '' );
+			fputcsv( $out, array_map( array( __CLASS__, 'defuse' ), $row ), ',', '"', '' );
 		}
 
 		fclose( $out ); // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose

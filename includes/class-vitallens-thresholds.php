@@ -78,6 +78,72 @@ class VitalLens_Thresholds {
 	}
 
 	/**
+	 * What one stored check says about one page on one device.
+	 *
+	 * The single rule every screen uses: real-user figures where Google has
+	 * them, the lab run's LCP and CLS where it does not. INP has no lab
+	 * equivalent, so a lab-only page is judged on two metrics.
+	 *
+	 * @param object $check A checks row, or a row carrying its columns.
+	 * @return array{lab: bool, origin: bool, values: array<string, float>, failing: string[], level: string, tightest: array|null}
+	 */
+	public static function judge( $check ) {
+		$source = isset( $check->field_source ) ? (string) $check->field_source : '';
+		$lab    = ( VitalLens_PSI_Client::FIELD_NONE === $source );
+		$prefix = $lab ? 'l_' : 'f_';
+
+		$values   = array();
+		$failing  = array();
+		$tightest = null;
+		$level    = self::UNKNOWN;
+		$rank     = array(
+			self::UNKNOWN => 0,
+			self::GOOD    => 1,
+			self::NEEDS   => 2,
+			self::POOR    => 3,
+		);
+
+		foreach ( $lab ? array( 'LCP', 'CLS' ) : self::core_metrics() as $metric ) {
+			$column = $prefix . strtolower( $metric );
+			if ( ! isset( $check->$column ) || null === $check->$column ) {
+				continue;
+			}
+			$value             = (float) $check->$column;
+			$values[ $metric ] = $value;
+			$verdict           = self::verdict( $metric, $value );
+
+			if ( $rank[ $verdict ] > $rank[ $level ] ) {
+				$level = $verdict;
+			}
+			if ( self::GOOD !== $verdict ) {
+				$failing[] = $metric;
+				continue;
+			}
+			$limit = self::good_limit( $metric );
+			if ( $limit ) {
+				$headroom = ( $limit - $value ) / $limit;
+				if ( null === $tightest || $headroom < $tightest['headroom'] ) {
+					$tightest = array(
+						'metric'   => $metric,
+						'value'    => $value,
+						'limit'    => $limit,
+						'headroom' => $headroom,
+					);
+				}
+			}
+		}
+
+		return array(
+			'lab'      => $lab,
+			'origin'   => ( VitalLens_PSI_Client::FIELD_ORIGIN === $source ),
+			'values'   => $values,
+			'failing'  => $failing,
+			'level'    => $level,
+			'tightest' => $tightest,
+		);
+	}
+
+	/**
 	 * Which band a value falls in.
 	 *
 	 * @param string     $metric Metric key.
