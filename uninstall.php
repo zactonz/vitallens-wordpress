@@ -54,3 +54,5 @@ delete_option( 'vitallens_last_digest' );
 delete_option( 'vitallens_mail_log' );
 delete_option( 'vitallens_auto_limit_hit' );
 delete_option( 'vitallens_upgrade_notice' );
+delete_option( 'vitallens_backfill' );
+delete_option( 'vitallens_lock_digest' );

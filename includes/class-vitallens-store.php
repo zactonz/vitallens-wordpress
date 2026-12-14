@@ -196,6 +196,11 @@ class VitalLens_Store {
 		if ( $from === (int) VITALLENS_DB_VERSION ) {
 			return;
 		}
+		// Noted before install() records the new version: after that, nothing
+		// else would say that the trend is still owed its history.
+		if ( $from > 0 && $from < 3 ) {
+			add_option( 'vitallens_backfill', 0, '', false );
+		}
 		self::install();
 
 		// An existing install, not a new one.
@@ -212,7 +217,7 @@ class VitalLens_Store {
 				update_option( VitalLens_Settings::OPTION, $saved, false );
 				update_option( 'vitallens_upgrade_notice', 1, false );
 			}
-			VitalLens_History::backfill();
+			self::maybe_backfill();
 			// Restart the "has it stopped?" clock: 1.0 did not record runs
 			// made without a key, which would now read as a long stall.
 			update_option( 'vitallens_scheduled_at', time(), false );
@@ -667,6 +672,94 @@ class VitalLens_Store {
 				(int) $offset
 			)
 		);
+	}
+
+	/**
+	 * One stored check.
+	 *
+	 * @param int $check_id Check id.
+	 * @return object|null
+	 */
+	public static function get_check( $check_id ) {
+		global $wpdb;
+		$table = self::checks_table();
+		// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- table name is built from $wpdb->prefix.
+		return $wpdb->get_row( $wpdb->prepare( "SELECT * FROM {$table} WHERE id = %d", (int) $check_id ) );
+	}
+
+	/**
+	 * The check a given one should be compared with.
+	 *
+	 * The newest of those stored before it, which is not the same as "the second
+	 * newest": a sweep and a manual run can both store a check for one page
+	 * before either has been judged, and a change would fall between them.
+	 *
+	 * @param object $check Check row.
+	 * @return object|null
+	 */
+	public static function check_before( $check ) {
+		global $wpdb;
+		$table = self::checks_table();
+		// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- table name is built from $wpdb->prefix.
+		return $wpdb->get_row(
+			$wpdb->prepare(
+				"SELECT * FROM {$table} WHERE tracked_id = %d AND id < %d ORDER BY checked_at DESC, id DESC LIMIT 1",
+				(int) $check->tracked_id,
+				(int) $check->id
+			)
+		);
+	}
+
+	/**
+	 * Take a short exclusive lock.
+	 *
+	 * The insert is what makes it exclusive: option_name is unique, so of two
+	 * simultaneous requests only one gets the row. A lock left by a request that
+	 * died is taken over once it is older than the time allowed.
+	 *
+	 * @param string $name Lock name.
+	 * @param int    $ttl  Seconds before an abandoned lock expires.
+	 * @return bool Whether this request now holds it.
+	 */
+	public static function lock( $name, $ttl ) {
+		global $wpdb;
+		$option = 'vitallens_lock_' . $name;
+		$now    = time();
+
+		$got = $wpdb->query( $wpdb->prepare( "INSERT IGNORE INTO {$wpdb->options} (option_name, option_value, autoload) VALUES (%s, %s, 'off')", $option, $now ) );
+		if ( ! $got ) {
+			$got = $wpdb->query( $wpdb->prepare( "UPDATE {$wpdb->options} SET option_value = %s WHERE option_name = %s AND option_value < %d", $now, $option, $now - (int) $ttl ) );
+		}
+		return (bool) $got;
+	}
+
+	/**
+	 * Give a lock back.
+	 *
+	 * @param string $name Lock name.
+	 * @return void
+	 */
+	public static function unlock( $name ) {
+		delete_option( 'vitallens_lock_' . $name );
+	}
+
+	/**
+	 * Build the trend from the history already stored, until it has worked once.
+	 *
+	 * The try is counted before it runs, so a backfill that dies part-way is
+	 * picked up by a later sweep, and one that can never finish stops after five.
+	 *
+	 * @return void
+	 */
+	public static function maybe_backfill() {
+		$tries = get_option( 'vitallens_backfill', false );
+		if ( false === $tries || (int) $tries >= 5 ) {
+			return;
+		}
+		update_option( 'vitallens_backfill', (int) $tries + 1, false );
+		if ( VitalLens_History::backfill() ) {
+			delete_option( 'vitallens_backfill' );
+		}
 	}
 
 	/**

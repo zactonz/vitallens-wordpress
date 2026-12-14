@@ -49,7 +49,7 @@ class VitalLens_History {
 	 * Run once, when an existing install gains the table: otherwise the trend
 	 * starts empty on a site that has been measuring for months.
 	 *
-	 * @return void
+	 * @return bool False when the history could not be read.
 	 */
 	public static function backfill() {
 		global $wpdb;
@@ -73,6 +73,9 @@ class VitalLens_History {
 					$offset
 				)
 			);
+			if ( '' !== $wpdb->last_error ) {
+				return false;
+			}
 			foreach ( (array) $rows as $row ) {
 				$row_day = substr( $row->checked_at, 0, 10 );
 				if ( '' !== $day && $row_day !== $day ) {
@@ -87,6 +90,7 @@ class VitalLens_History {
 		if ( '' !== $day ) {
 			self::snapshot_state( $day, $state );
 		}
+		return true;
 	}
 
 	/**

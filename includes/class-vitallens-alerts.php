@@ -78,12 +78,12 @@ class VitalLens_Alerts {
 	 * @return void
 	 */
 	public static function evaluate( $check_id, $tracked, $result ) {
-		$current = VitalLens_Store::latest_check( (int) $tracked->id, 0 );
+		$current = VitalLens_Store::get_check( $check_id );
 		if ( ! $current ) {
 			return;
 		}
 
-		$previous = VitalLens_Store::latest_check( (int) $tracked->id, 1 );
+		$previous = VitalLens_Store::check_before( $current );
 		if ( ! $previous ) {
 			/*
 			 * Nothing to compare with, so this is not a change -- but it is
@@ -205,9 +205,9 @@ class VitalLens_Alerts {
 			if ( empty( VitalLens_Settings::get( $types[ $type ]['setting'] ) ) ) {
 				continue;
 			}
-			// Per page, per kind, per day: a flapping metric cannot turn into
-			// a stream of mail.
-			if ( get_transient( self::sent_key( $type, $tracked->id ) ) ) {
+			// Per page, per metric, per kind, per day: a flapping metric cannot
+			// turn into a stream of mail, and cannot silence another metric.
+			if ( get_transient( self::sent_key( $type, $change['metric'], $tracked->id ) ) ) {
 				continue;
 			}
 			$keep[] = $change;
@@ -297,7 +297,7 @@ class VitalLens_Alerts {
 
 		if ( $sent ) {
 			foreach ( $keep as $change ) {
-				set_transient( self::sent_key( $change['type'], $tracked->id ), 1, DAY_IN_SECONDS );
+				set_transient( self::sent_key( $change['type'], $change['metric'], $tracked->id ), 1, DAY_IN_SECONDS );
 			}
 		}
 
@@ -314,14 +314,17 @@ class VitalLens_Alerts {
 	}
 
 	/**
-	 * Cooldown key for one kind of alert on one row today.
+	 * Cooldown key for one kind of alert on one metric of one row today.
+	 *
+	 * "Today" is the site's day, not UTC's.
 	 *
 	 * @param string $type       Alert type.
+	 * @param string $metric     Metric key.
 	 * @param int    $tracked_id Row id.
 	 * @return string
 	 */
-	private static function sent_key( $type, $tracked_id ) {
-		return 'vitallens_sent_' . md5( $type . ':' . (int) $tracked_id . ':' . gmdate( 'Y-m-d' ) );
+	private static function sent_key( $type, $metric, $tracked_id ) {
+		return 'vitallens_sent_' . md5( $type . ':' . $metric . ':' . (int) $tracked_id . ':' . wp_date( 'Y-m-d' ) );
 	}
 
 	/**
@@ -351,7 +354,7 @@ class VitalLens_Alerts {
 		if ( empty( VitalLens_Settings::get( 'alert_failing' ) ) ) {
 			return;
 		}
-		$queue = get_option( self::DIGEST_OPTION );
+		$queue = self::read_fresh( self::DIGEST_OPTION );
 		if ( ! is_array( $queue ) || empty( $queue['rows'] ) ) {
 			$queue = array(
 				'since' => time(),
@@ -377,6 +380,26 @@ class VitalLens_Alerts {
 		if ( ! is_array( $queue ) || empty( $queue['rows'] ) ) {
 			return;
 		}
+		// A scheduled sweep and a manual run can finish at the same moment, and
+		// only one of them may send.
+		if ( ! VitalLens_Store::lock( 'digest', 10 * MINUTE_IN_SECONDS ) ) {
+			return;
+		}
+		self::send_digest( $force );
+		VitalLens_Store::unlock( 'digest' );
+	}
+
+	/**
+	 * Send the summary. Only ever called while holding the lock.
+	 *
+	 * @param bool $force Send now.
+	 * @return void
+	 */
+	private static function send_digest( $force ) {
+		$queue = self::read_fresh( self::DIGEST_OPTION );
+		if ( ! is_array( $queue ) || empty( $queue['rows'] ) ) {
+			return;
+		}
 		if ( empty( VitalLens_Settings::get( 'alert_failing' ) ) ) {
 			delete_option( self::DIGEST_OPTION );
 			return;
@@ -385,16 +408,20 @@ class VitalLens_Alerts {
 			if ( VitalLens_Store::count_unattempted() > 0 && (int) $queue['since'] > time() - 2 * HOUR_IN_SECONDS ) {
 				return;
 			}
-			if ( (int) get_option( 'vitallens_last_digest', 0 ) > time() - 6 * HOUR_IN_SECONDS ) {
+			if ( (int) self::read_fresh( 'vitallens_last_digest' ) > time() - 6 * HOUR_IN_SECONDS ) {
+				return;
+			}
+			if ( isset( $queue['retry_after'] ) && (int) $queue['retry_after'] > time() ) {
 				return;
 			}
 		}
 
 		// Read again at send time: a page fixed or removed while waiting is
 		// not news.
-		$failing = self::failing_rows( array_keys( $queue['rows'] ) );
+		$ids     = array_keys( $queue['rows'] );
+		$failing = self::failing_rows( $ids );
 		if ( ! $failing ) {
-			delete_option( self::DIGEST_OPTION );
+			self::dequeue( $ids );
 			return;
 		}
 
@@ -416,10 +443,56 @@ class VitalLens_Alerts {
 			)
 		);
 
-		update_option( 'vitallens_last_digest', time(), false );
-		if ( $sent ) {
-			delete_option( self::DIGEST_OPTION );
+		if ( ! $sent ) {
+			// Kept, and tried again in an hour. The six-hour quiet period is for
+			// mail that was actually sent.
+			$queue = self::read_fresh( self::DIGEST_OPTION );
+			if ( is_array( $queue ) ) {
+				$queue['retry_after'] = time() + HOUR_IN_SECONDS;
+				update_option( self::DIGEST_OPTION, $queue, false );
+			}
+			return;
 		}
+		update_option( 'vitallens_last_digest', time(), false );
+		self::dequeue( $ids );
+	}
+
+	/**
+	 * Take the rows just dealt with off the queue.
+	 *
+	 * Only those: a page queued while the email was going out has not been
+	 * reported yet.
+	 *
+	 * @param int[] $ids Row ids.
+	 * @return void
+	 */
+	private static function dequeue( $ids ) {
+		$queue = self::read_fresh( self::DIGEST_OPTION );
+		$left  = is_array( $queue ) && ! empty( $queue['rows'] ) ? array_diff_key( $queue['rows'], array_flip( $ids ) ) : array();
+		if ( ! $left ) {
+			delete_option( self::DIGEST_OPTION );
+			return;
+		}
+		update_option(
+			self::DIGEST_OPTION,
+			array(
+				'since' => time(),
+				'rows'  => $left,
+			),
+			false
+		);
+	}
+
+	/**
+	 * An option as the database has it now, not as this request first saw it.
+	 *
+	 * @param string $option Option name.
+	 * @return mixed
+	 */
+	private static function read_fresh( $option ) {
+		wp_cache_delete( $option, 'options' );
+		wp_cache_delete( 'notoptions', 'options' );
+		return get_option( $option );
 	}
 
 	/**

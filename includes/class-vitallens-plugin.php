@@ -157,6 +157,7 @@ class VitalLens_Plugin {
 		 * an empty "What is causing this" for good.
 		 */
 		VitalLens_Store::maybe_upgrade();
+		VitalLens_Store::maybe_backfill();
 
 		if ( ! VitalLens_Settings::has_key() ) {
 			// Still proof that the schedule fires: without this, adding a key
