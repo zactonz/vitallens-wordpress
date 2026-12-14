@@ -26,7 +26,7 @@ Google publishes real-user measurements (CrUX) only for URLs with enough traffic
 * **Fix once, help many** — the causes that affect the most pages, so a theme or plugin problem is fixed once rather than page by page.
 * **One row per page**, with mobile and desktop side by side and tracking switched on or off for each.
 * **How many visits were good, need work or were poor**, under each real-user figure.
-* **New content tracked automatically** when it is published, scheduled posts included, if you switch it on.
+* **New content tracked automatically** when it is published, scheduled posts included. On for a new install; off after an update until you switch it on.
 * **The cause, not just the symptom** — which element moved, what moved it, and how much of the score it accounts for. "CLS 0.16" names the metric; "a 0.162 shift on div.np-maker-layout, caused by an image with no explicit size and two web fonts" is something you can go and fix.
 * **History** for every tracked page, built from your own stored checks, with the failing threshold drawn on the chart and a readout on hover or arrow keys.
 * **Email alerts** that fire *before* a page crosses a threshold, not only after, with one summary of pages already failing when first measured, a test button and a log of what was sent.
@@ -61,7 +61,7 @@ VitalLens talks to Google directly using your own PageSpeed Insights API key. It
 
 This plugin connects to the Google PageSpeed Insights API to measure Core Web Vitals for the pages you choose to track. That measurement is what the plugin does, so the service is required rather than optional.
 
-**What is sent, and when.** Every scheduled check sends one request per tracked page per device strategy. Each request carries the public URL of that page and the Google API key you entered in Settings. If you switch on automatic tracking, newly published content is added to the tracked pages, so its URL is sent in the same way. The same request is sent when you press **Test key** or **Test and save**, when you press **Run checks now**, and when you press **Check now** on a page's report. Nothing else leaves your site: no post content, no visitor data, no personal information, and nothing is sent to Zactonz or to any server of ours.
+**What is sent, and when.** Every scheduled check sends one request per tracked page per device strategy. Each request carries the public URL of that page and the Google API key you entered in Settings. While automatic tracking is on — it is on for a new install, and off after an update until you switch it on — newly published content is added to the tracked pages, so its URL is sent in the same way. The same request is sent when you press **Test key** or **Test and save**, when you press **Run checks now**, and when you press **Check now** on a page's report. Nothing else leaves your site: no post content, no visitor data, no personal information, and nothing is sent to Zactonz or to any server of ours.
 
 **Where it goes.** https://www.googleapis.com/pagespeedonline/v5/runPagespeed
 
@@ -87,7 +87,7 @@ Yes. Anything with a public URL can be tracked, and Settings lets you choose whi
 
 = Are new posts tracked automatically? =
 
-If you switch it on under Settings → Content. It is on for new installs and off after an update, because each tracked page uses your API quota. It stops at a limit you can change.
+On a new install, yes. After an update from an earlier version it stays off until you switch it on under Settings → Content, because each tracked page uses your API quota. It stops at a limit you can change.
 
 = Checks have stopped running. Why? =
 
@@ -115,11 +115,12 @@ If you genuinely want the tables gone, there is a tick box on the Settings scree
 
 == Screenshots ==
 
-1. The dashboard — what the last run found, including when it found nothing.
-2. The two-dot column on the Pages list, with the hover card.
-3. One page's report: real-user data, the lab test, and 90 days of history.
-4. Settings, with the cron command filled in for your install.
-5. The site-wide report: every tracked page in one table, ready to print or save as a PDF.
+1. The dashboard: where the site stands today, and whether it is getting better or worse.
+2. Tracked pages: one row per page, with mobile and desktop tracked separately.
+3. One page's report: both devices, real-user data, the lab test and the history behind them.
+4. The two-dot column on the Pages list, with the hover card.
+5. Settings: your API key, the schedule and what it costs in API calls.
+6. The site-wide report, ready to print or save as a PDF.
 
 == Changelog ==
 
@@ -135,6 +136,8 @@ If you genuinely want the tables gone, there is a tick box on the Settings scree
 * Changed: screens update without reloading. Run checks now checks one page at a time with progress, so it cannot time out.
 * Fixed: a new install showed no way to the API key, and Export and Run checks now were active with nothing to act on.
 * Fixed: a page already failing when first measured was never emailed about. It is now listed in a summary, and one email names every metric that changed instead of only the first.
+* Fixed: a second metric that started failing on a page the same day was never emailed.
+* Fixed: no email was sent when Google first had visitor data for a page and it showed the page failing.
 * Fixed: a page whose permalink changed went on being measured at its old address.
 * Fixed: unpublished and trashed pages were still checked and counted.
 * Fixed: the "checks have stopped" email could not be sent when the schedule had died, and could be sent wrongly after adding a key or reactivating.
