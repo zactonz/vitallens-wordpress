@@ -104,13 +104,28 @@ class VitalLens_Alerts {
 		$metrics = $use_lab ? array( 'LCP', 'CLS', 'TBT' ) : VitalLens_Thresholds::core_metrics();
 
 		$changes = array();
+		$before  = VitalLens_Thresholds::judge( $previous );
 		foreach ( $metrics as $metric ) {
 			$column = $prefix . strtolower( $metric );
-			if ( ! isset( $current->$column, $previous->$column ) ) {
+			if ( ! isset( $current->$column ) ) {
 				continue;
 			}
-
 			$now = (float) $current->$column;
+
+			if ( ! isset( $previous->$column ) ) {
+				// No figure last time to compare with, typically because Google
+				// had no visitor data yet. It is still news if this fails and
+				// the last check did not already say so.
+				if ( VitalLens_Thresholds::GOOD !== VitalLens_Thresholds::verdict( $metric, $now ) && ! in_array( $metric, $before['failing'], true ) ) {
+					$changes[] = array(
+						'type'   => 'failing',
+						'metric' => $metric,
+						'was'    => null,
+						'now'    => $now,
+					);
+				}
+				continue;
+			}
 			$was = (float) $previous->$column;
 
 			if ( ! VitalLens_Thresholds::is_material( $metric, $was, $now ) ) {
@@ -265,13 +280,15 @@ class VitalLens_Alerts {
 		$rows = array();
 		foreach ( $keep as $change ) {
 			$metric = $change['metric'];
-			$value  = sprintf(
+			$limit  = VitalLens_Thresholds::format( $metric, VitalLens_Thresholds::good_limit( $metric ) );
+			$now    = VitalLens_Thresholds::format( $metric, $change['now'] );
+			if ( null === $change['was'] ) {
+				/* translators: 1: value, 2: the limit. */
+				$value = sprintf( __( '%1$s (good up to %2$s)', 'vitallens' ), $now, $limit );
+			} else {
 				/* translators: 1: earlier value, 2: later value, 3: the limit. */
-				__( '%1$s → %2$s (good up to %3$s)', 'vitallens' ),
-				VitalLens_Thresholds::format( $metric, $change['was'] ),
-				VitalLens_Thresholds::format( $metric, $change['now'] ),
-				VitalLens_Thresholds::format( $metric, VitalLens_Thresholds::good_limit( $metric ) )
-			);
+				$value = sprintf( __( '%1$s → %2$s (good up to %3$s)', 'vitallens' ), VitalLens_Thresholds::format( $metric, $change['was'] ), $now, $limit );
+			}
 			$rows[] = array( self::metric_name( $metric ), $value );
 		}
 
